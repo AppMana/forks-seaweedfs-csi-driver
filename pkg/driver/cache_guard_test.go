@@ -48,6 +48,9 @@ func TestBuildMountArgsCacheMinFreePercentAdaptsAcrossMounts(t *testing.T) {
 	if !slices.Contains(args1, "-readerCacheMode=sequential") {
 		t.Fatalf("first mount should preserve -readerCacheMode=sequential, got %v", args1)
 	}
+	if !slices.Contains(args1, "-cacheMinFreePercent=20") {
+		t.Fatalf("first mount should pass -cacheMinFreePercent=20 to weed mount, got %v", args1)
+	}
 
 	// Non-cache disk usage clears on the node without restarting the CSI node plugin.
 	availMB = 530000

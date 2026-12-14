@@ -156,6 +156,7 @@ func (m *mountServiceMounter) buildMountArgs(targetPath, cacheDir, localSocket s
 		"filer.path":         filerPath,
 		"cacheCapacityMB":      strconv.Itoa(m.driver.CacheCapacityMB),
 		"wholeCacheCapacityMB": "",
+		"cacheMinFreePercent":  cacheMinFreePercentArg(m.driver.CacheMinFreePercent),
 		"readerCacheSizeMB":    "",
 		"cacheMetaTtlSec":      strconv.Itoa(m.driver.CacheMetaTtlSec),
 		"concurrentReaders":  strconv.Itoa(m.driver.ConcurrentReaders),
@@ -293,6 +294,13 @@ func writeBufferSizeArg(mb int) string {
 		return ""
 	}
 	return strconv.Itoa(mb)
+}
+
+func cacheMinFreePercentArg(percent int) string {
+	if percent <= 0 {
+		return ""
+	}
+	return strconv.Itoa(percent)
 }
 
 func initialCollectionQuotaMB(capacityBytes string) string {
