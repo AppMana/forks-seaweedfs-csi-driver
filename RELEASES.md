@@ -7,6 +7,44 @@ Each release is the exact images of one CI candidate (`build-images.yml`,
 Earlier releases (`v1.4.12-appmana.post.*`, `v1.4.26-appmana.post.*`)
 predate this file.
 
+## v1.4.34-appmana.post.6
+
+Source `96f4a256c19a217b4ea783d67907cbc998daba15`, candidate
+`candidate-96f4a256c19a217b4ea783d67907cbc998daba15-49357480498-1`.
+Linux and Windows mount images run weed 4.51
+`25496e9ba86f3c642f9cd2739db1a8d4b87914ea` (`4.51-appmana.8`) with go-fuse
+`ee4fb2f73956e336d851e77993fcb3702e38e62c`. Windows keeps WinFsp 2.1.25156
+and DLL `appmana-dll-2.1-066843359`
+(SHA256 `082f0cedc800a7ea29f726b9d3116358d20278c0de64f21ccb1c3e14d68c9d9e`).
+The node plugin builds against the same weed API.
+
+- Node plugin adds `--cacheMinFreePercent` (`0–99`, default `0`): evaluates
+  available filesystem capacity (`statfs`) and background-refreshed cache
+  directory usage on each mount so `wholeCacheCapacityMB` and `cacheCapacityMB`
+  preserve the configured free-space reserve dynamically without a static
+  startup wrapper, clamping to a `1024 MiB` active eviction floor when below
+  reserve.
+- Mount binary advances to weed `4.51-appmana.8` (`25496e9ba`), retaining
+  asynchronous shared disk-cache maintenance (`7c9a48c7815d`) and adding W3C
+  trace propagation across shared and prefetched chunk reads.
+
+Compatibility: no protobuf, required flag or cache-format changes; mount and
+node plugin roll independently (deployments enabling `--cacheMinFreePercent`
+require the post.6 node plugin). Existing cached chunks remain usable.
+
+Qualification: image build 49357480498 passed race and native Windows tests;
+weed `25496e9ba` passed storage reliability 48629709895 and Windows workflow
+48629710017.
+
+| Image | Digest |
+| --- | --- |
+| `seaweedfs-csi-driver:v1.4.34-appmana.post.6` | `sha256:b45aaec4b0676233c21544f074365331f6c3a1cbfe2b78303f765c1c4310be27` |
+| `seaweedfs-csi-driver:v1.4.34-appmana.post.6-linux-amd64` | `sha256:c2bdbae021e95b5d3c79cd321094dde25cf4893ccdd93cbe87f3bb2fef344a10` |
+| `seaweedfs-csi-driver:v1.4.34-appmana.post.6-windows-ltsc2022` | `sha256:71c7eddb0b8130c6d65e772574829477ca18741871da9d80f6ef0d574eb8c7ec` |
+| `seaweedfs-mount:v1.4.34-appmana.post.6` | `sha256:479693bc3819490a0b41214532ba360994b1fbe9871c2117351f573d0f2ce714` |
+| `seaweedfs-mount:v1.4.34-appmana.post.6-linux-amd64` | `sha256:73eb858308b3b95861f6a04e44aad75d337df5478f256182e0467a959ce4a2da` |
+| `seaweedfs-mount:v1.4.34-appmana.post.6-windows-ltsc2022` | `sha256:5d6aac091e3cd0391cf1ef40d40f8a48ea80a360ae7dfb59254dfcee3e737c21` |
+
 ## v1.4.34-appmana.post.5
 
 Source `181056768d3cf432e99820c63ff987eee0e98cdc`, candidate
