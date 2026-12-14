@@ -37,6 +37,15 @@ Qualification: image build 49370691503 passed race and native Windows tests;
 weed `526247461` passed storage reliability 49369833571 and Windows workflow
 49369833390.
 
+| Image | Digest |
+| --- | --- |
+| `seaweedfs-csi-driver:v1.4.34-appmana.post.7` | `sha256:a071d10062207b7bd3e1f721647a686d9a38c277ae5fb1f051cd6bcc0508149a` |
+| `seaweedfs-csi-driver:v1.4.34-appmana.post.7-linux-amd64` | `sha256:55c0c5863f0e3c160df06d4afd32df47c6cd779f5c711d8465825412bbfdf985` |
+| `seaweedfs-csi-driver:v1.4.34-appmana.post.7-windows-ltsc2022` | `sha256:21f2b87577b462029d92ce9733b9dc7ec63a2cd4d5d1b15fabbdce7a3b5979fc` |
+| `seaweedfs-mount:v1.4.34-appmana.post.7` | `sha256:249b59a1a99dd3d580abd1875d46f60e7e02e3550dcf2c1962ee3b7e22e157f9` |
+| `seaweedfs-mount:v1.4.34-appmana.post.7-linux-amd64` | `sha256:52532973726746fc44973b16b703196eeb678d4cba565d11796f1d96d540584c` |
+| `seaweedfs-mount:v1.4.34-appmana.post.7-windows-ltsc2022` | `sha256:67447f5423c5e41f46225295036dc58bb33680f5de72e23ee58595261a5ebf00` |
+
 ## v1.4.34-appmana.post.6
 
 Source `96f4a256c19a217b4ea783d67907cbc998daba15`, candidate
