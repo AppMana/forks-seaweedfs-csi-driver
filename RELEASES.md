@@ -7,6 +7,36 @@ Each release is the exact images of one CI candidate (`build-images.yml`,
 Earlier releases (`v1.4.12-appmana.post.*`, `v1.4.26-appmana.post.*`)
 predate this file.
 
+## v1.4.34-appmana.post.7
+
+Source `aa3bcc484fdb4fadab7689e30509d9889e3d7bb6`, candidate
+`candidate-aa3bcc484fdb4fadab7689e30509d9889e3d7bb6-49370691503-1`.
+Linux and Windows mount images run weed 4.51
+`5262474617fe0f0814f0ec87ae85af019b668337` (`4.51-appmana.9`) with go-fuse
+`ee4fb2f73956e336d851e77993fcb3702e38e62c`. Windows keeps WinFsp 2.1.25156
+and DLL `appmana-dll-2.1-066843359`
+(SHA256 `082f0cedc800a7ea29f726b9d3116358d20278c0de64f21ccb1c3e14d68c9d9e`).
+The node plugin builds against the same weed API.
+
+- Mount binary advances to weed `4.51-appmana.9` (`526247461`): moves free-space
+  reserve enforcement directly into the mount chunk cache (`-cacheMinFreePercent`,
+  `0–99`, default `0`) so cached writes skip disk admission when free filesystem
+  blocks fall below the reserve and background eviction trims down to both the
+  cache capacity and the free-space target without a dynamic startup clamp.
+- Node plugin passes `-cacheMinFreePercent` directly through to `weed mount`
+  when `--cacheMinFreePercent` is non-zero, leaving `wholeCacheCapacityMB` and
+  `cacheCapacityMB` unmodified instead of scanning the shared cache directory on
+  node startup and mount requests.
+
+Compatibility: no protobuf, required flag or cache-format changes; mount and
+node plugin roll independently (deployments enabling `--cacheMinFreePercent`
+require both the post.7 node plugin and post.7 mount image). Existing cached
+chunks remain usable.
+
+Qualification: image build 49370691503 passed race and native Windows tests;
+weed `526247461` passed storage reliability 49369833571 and Windows workflow
+49369833390.
+
 ## v1.4.34-appmana.post.6
 
 Source `96f4a256c19a217b4ea783d67907cbc998daba15`, candidate
