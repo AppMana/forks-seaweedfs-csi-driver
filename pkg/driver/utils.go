@@ -47,6 +47,7 @@ func NewNodeServer(n *SeaweedFsDriver) *NodeServer {
 	}
 	ns.recoverStagedVolumesFromDisk(n.StagingScanDir)
 	ns.removeOrphanCacheDirs()
+	n.startInitialCacheSizeRefresh()
 	ns.startHealthMonitor(defaultHealthCheckInterval)
 	ns.startCacheSweeper(cacheSweepInterval)
 	return ns

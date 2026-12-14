@@ -27,6 +27,7 @@ var (
 	mountExtraArgs       = flag.String("mountExtraArgs", "[]", "JSON array of extra weed mount flags, using -name=value or boolean -name")
 	concurrentReaders    = flag.Int("concurrentReaders", 128, "limit concurrent chunk fetches for read operations")
 	cacheCapacityMB      = flag.Int("cacheCapacityMB", 0, "local file chunk cache capacity in MB")
+	cacheMinFreePercent  = flag.Int("cacheMinFreePercent", 0, "minimum free space percentage (0-99) to preserve on the cache filesystem when sizing wholeCacheCapacityMB and cacheCapacityMB (0 disables)")
 	writeBufferSizeMB    = flag.Int("writeBufferSizeMB", 0, "cap on each mount's dirty data (memory and swap) in MB, so close() and fsync() drain within the mount's request deadline; 0 means no cap")
 	cacheMetaTtlSec      = flag.Int("cacheMetaTtlSec", 60, "metadata cache TTL in seconds")
 	cacheDir             = flag.String("cacheDir", driver.DefaultCacheDir, "node cache base: per-volume caches <cacheDir>/<sha256 of volume id> and the shared chunk cache <cacheDir>/chunks")
@@ -98,6 +99,7 @@ func main() {
 	drv.ConcurrentReaders = *concurrentReaders
 	drv.MountExtraArgs = parsedMountExtraArgs
 	drv.CacheCapacityMB = *cacheCapacityMB
+	drv.CacheMinFreePercent = *cacheMinFreePercent
 	drv.CacheMetaTtlSec = *cacheMetaTtlSec
 	drv.WriteBufferSizeMB = *writeBufferSizeMB
 	drv.CacheDir = *cacheDir
@@ -119,6 +121,9 @@ func convertRequiredValues() error {
 	}
 	if err := driver.ValidateMountArgs(parsedMountExtraArgs); err != nil {
 		return err
+	}
+	if *cacheMinFreePercent < 0 || *cacheMinFreePercent >= 100 {
+		return fmt.Errorf("cacheMinFreePercent must be between 0 and 99, got %d", *cacheMinFreePercent)
 	}
 
 	// Convert DataLocalityStr to DataLocality

@@ -3,6 +3,7 @@ package driver
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -238,6 +239,43 @@ func (m *mountServiceMounter) buildMountArgs(targetPath, cacheDir, localSocket s
 		}
 	}
 
+	extraArgs := slices.Clone(m.driver.MountExtraArgs)
+	if m.driver.CacheMinFreePercent > 0 {
+		requestedScopeMB, _ := strconv.Atoi(argsMap["cacheCapacityMB"])
+		requestedWholeMB, _ := strconv.Atoi(argsMap["wholeCacheCapacityMB"])
+		for _, extra := range extraArgs {
+			if raw, ok := strings.CutPrefix(extra, "-wholeCacheCapacityMB="); ok {
+				if parsed, err := strconv.Atoi(raw); err == nil {
+					requestedWholeMB = parsed
+				}
+			}
+		}
+		effectiveScopeMB, effectiveWholeMB, applied := m.driver.guardedCacheCapacitiesMB(m.volumeID, requestedScopeMB, requestedWholeMB)
+		if applied {
+			if effectiveScopeMB > 0 {
+				argsMap["cacheCapacityMB"] = strconv.Itoa(effectiveScopeMB)
+			}
+			argsMap["wholeCacheCapacityMB"] = ""
+			wholeArg := fmt.Sprintf("-wholeCacheCapacityMB=%d", effectiveWholeMB)
+			replaced := false
+			filtered := extraArgs[:0]
+			for _, extra := range extraArgs {
+				if strings.HasPrefix(extra, "-wholeCacheCapacityMB=") {
+					if !replaced {
+						filtered = append(filtered, wholeArg)
+						replaced = true
+					}
+					continue
+				}
+				filtered = append(filtered, extra)
+			}
+			if !replaced {
+				filtered = append(filtered, wholeArg)
+			}
+			extraArgs = filtered
+		}
+	}
+
 	for key, value := range argsMap {
 		if value == "" {
 			continue
@@ -245,7 +283,7 @@ func (m *mountServiceMounter) buildMountArgs(targetPath, cacheDir, localSocket s
 		args = append(args, fmt.Sprintf("-%s=%s", key, value))
 	}
 
-	return append(args, m.driver.MountExtraArgs...), nil
+	return append(args, extraArgs...), nil
 }
 
 // writeBufferSizeArg leaves the mount's own default (no cap) when the node

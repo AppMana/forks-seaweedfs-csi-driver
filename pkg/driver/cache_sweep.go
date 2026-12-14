@@ -40,4 +40,5 @@ func (ns *NodeServer) runCacheSweep() {
 		}
 	}()
 	ns.removeOrphanCacheDirs()
+	ns.Driver.triggerCacheSizeRefresh()
 }

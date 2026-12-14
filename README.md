@@ -54,6 +54,7 @@ Node plugin flags set the default for every mount on the node:
 | --- | --- | --- |
 | `--cacheDir` | `/var/cache/seaweedfs`, `C:\var\cache\seaweedfs` | Base of per-volume cache directories, `<cacheDir>/<sha256 of volume id>`, and of the node's shared chunk cache `<cacheDir>/chunks`. |
 | `--cacheCapacityMB` | 0 | Each mount's on-disk read cache (`weed mount -cacheCapacityMB`); `0` disables it. |
+| `--cacheMinFreePercent` | 0 (off) | Percentage (`0–99`) of the cache filesystem kept free when sizing `wholeCacheCapacityMB` and `cacheCapacityMB` for each mount. |
 | `--writeBufferSizeMB` | 0 (no cap) | Each mount's dirty-data cap, memory plus swap. |
 | `--concurrentWriters`, `--concurrentReaders` | 128 | Upload and chunk-fetch concurrency per mount. |
 | `--cacheMetaTtlSec` | 60 | Metadata cache TTL. |

@@ -24,3 +24,28 @@ func TestPathFlagDefaultsArePlatformDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheMinFreePercentFlagValidation(t *testing.T) {
+	f := flag.Lookup("cacheMinFreePercent")
+	if f == nil {
+		t.Fatal("flag cacheMinFreePercent is not defined")
+	}
+	if f.DefValue != "0" {
+		t.Fatalf("--cacheMinFreePercent default = %q, want 0", f.DefValue)
+	}
+	orig := *cacheMinFreePercent
+	t.Cleanup(func() { *cacheMinFreePercent = orig })
+
+	for _, invalid := range []int{-1, 100, 150} {
+		*cacheMinFreePercent = invalid
+		if err := convertRequiredValues(); err == nil {
+			t.Fatalf("convertRequiredValues accepted invalid cacheMinFreePercent=%d", invalid)
+		}
+	}
+	for _, valid := range []int{0, 20, 99} {
+		*cacheMinFreePercent = valid
+		if err := convertRequiredValues(); err != nil {
+			t.Fatalf("convertRequiredValues rejected valid cacheMinFreePercent=%d: %v", valid, err)
+		}
+	}
+}

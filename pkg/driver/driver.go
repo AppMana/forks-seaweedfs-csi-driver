@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/datalocality"
@@ -43,11 +45,21 @@ type SeaweedFsDriver struct {
 	ConcurrentWriters int
 	ConcurrentReaders int
 	MountExtraArgs    []string
-	CacheCapacityMB   int
+	CacheCapacityMB int
+	// CacheMinFreePercent preserves at least this percentage of the cache
+	// filesystem free when sizing wholeCacheCapacityMB and cacheCapacityMB.
+	CacheMinFreePercent int
 	// WriteBufferSizeMB caps each mount's dirty data (memory and swap), 0 for no cap.
 	WriteBufferSizeMB int
 	CacheMetaTtlSec   int
 	CacheDir          string
+
+	readCacheFsUsage     func(path string) (*volumeUsage, error)
+	measureCacheDirBytes func(path string) (int64, error)
+	cacheSizeMu          sync.Mutex
+	cacheSizeBytes       int64
+	cacheSizeMeasuredAt  time.Time
+	cacheSizeRefreshing  bool
 	UidMap            string
 	GidMap            string
 	signature         int32
