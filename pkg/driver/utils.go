@@ -45,11 +45,16 @@ func NewNodeServer(n *SeaweedFsDriver) *NodeServer {
 			return &mountServiceUnmounter{client: client, volumeID: volumeID}, nil
 		},
 	}
+	if err := ns.restoreMountState(currentFuseMounts); err != nil {
+		glog.Warningf("mount state: could not restore mount tracking: %v", err)
+	}
 	ns.recoverStagedVolumesFromDisk(n.StagingScanDir)
 	ns.removeOrphanCacheDirs()
 	n.startInitialCacheSizeRefresh()
 	ns.startHealthMonitor(defaultHealthCheckInterval)
 	ns.startCacheSweeper(cacheSweepInterval)
+	ns.startOrphanSweeper(defaultOrphanSweepInterval)
+	ns.startTakeoverLoop(takeoverInterval)
 	return ns
 }
 

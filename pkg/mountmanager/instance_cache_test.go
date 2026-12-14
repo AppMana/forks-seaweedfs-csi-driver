@@ -52,7 +52,7 @@ func TestMountRemovesUnheldInstanceCaches(t *testing.T) {
 	t.Cleanup(func() { close(process.exited); close(process.done) })
 	origStart := startWeedMount
 	t.Cleanup(func() { startWeedMount = origStart })
-	startWeedMount = func(command string, args []string, target, volumeID string) (*weedMountProcess, error) {
+	startWeedMount = func(command string, args []string, target, volumeID, _ string) (*weedMountProcess, error) {
 		// The new weed mount has opened its instance directory by the
 		// time its mount is up.
 		holdOpen(t, procRoot, 100, filepath.Join(live, "meta", "LOCK"))

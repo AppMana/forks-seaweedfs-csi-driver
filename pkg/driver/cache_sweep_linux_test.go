@@ -33,6 +33,10 @@ func (m *blockingMounter) Mount(target string) (Unmounter, error) {
 	return &fakeUnmounter{parent: &fakeMounter{}}, nil
 }
 
+func (m *blockingMounter) MountForPod(target string) (Unmounter, error) {
+	return m.Mount(target)
+}
+
 // A volume being staged has a cache before it is recorded as staged and
 // before its mount answers on its local socket. A sweep during that window
 // must not take the cache from under the starting mount.

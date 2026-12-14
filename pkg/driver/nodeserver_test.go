@@ -6,9 +6,14 @@ package driver
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"k8s.io/mount-utils"
 )
 
 // fakeMounter records Mount/Unmount calls and reports success without
@@ -18,6 +23,12 @@ type fakeMounter struct {
 	unmountCalls int
 	lastTarget   string
 	mountErr     error
+	// podMounts and podUnmounts list the targets of the mounts made for
+	// single pods and of those stopped again.
+	podMounts   []string
+	podUnmounts []string
+	// podUnmountErr fails the stop of a pod's mount.
+	podUnmountErr error
 }
 
 func (f *fakeMounter) Mount(target string) (Unmounter, error) {
@@ -29,14 +40,46 @@ func (f *fakeMounter) Mount(target string) (Unmounter, error) {
 	return &fakeUnmounter{parent: f}, nil
 }
 
+// MountForPod also enters the mount in a fake mount table, where the node
+// plugin would find the mount that a mount service makes.
+func (f *fakeMounter) MountForPod(target string) (Unmounter, error) {
+	if f.mountErr != nil {
+		return nil, f.mountErr
+	}
+	f.podMounts = append(f.podMounts, target)
+	if mounts, ok := mountutil.(*mount.FakeMounter); ok {
+		if err := mounts.Mount("seaweedfs", target, "fuse.seaweedfs", nil); err != nil {
+			return nil, err
+		}
+	}
+	return &fakeUnmounter{parent: f, podTarget: target}, nil
+}
+
 type fakeUnmounter struct {
-	parent *fakeMounter
+	parent    *fakeMounter
+	podTarget string
 }
 
 func (f *fakeUnmounter) Unmount() error {
-	f.parent.unmountCalls++
+	if f.podTarget == "" {
+		f.parent.unmountCalls++
+		return nil
+	}
+	f.parent.podUnmounts = append(f.parent.podUnmounts, f.podTarget)
+	if f.parent.podUnmountErr != nil {
+		return f.parent.podUnmountErr
+	}
+	if mounts, ok := mountutil.(*mount.FakeMounter); ok {
+		return mounts.Unmount(f.podTarget)
+	}
 	return nil
 }
+
+type mountFunc func(target string) (Unmounter, error)
+
+func (f mountFunc) Mount(target string) (Unmounter, error) { return f(target) }
+
+func (f mountFunc) MountForPod(target string) (Unmounter, error) { return f(target) }
 
 // newTestNodeServer returns a NodeServer with all mount/filesystem
 // factories replaced so tests do not touch the mount service or k8s API.
@@ -199,5 +242,38 @@ func TestStageNewVolumeValidatesMergedValues(t *testing.T) {
 	_, err := ns.stageNewVolume("/buckets/pvc-1", stagingPath, map[string]string{"writebackCache": "yes"}, false)
 	if err == nil || !strings.Contains(err.Error(), "invalid argument") {
 		t.Fatalf("expected invalid argument error, got %v", err)
+	}
+}
+
+// The volume is tracked only after its mount succeeds, so the orphan sweep
+// must stay off the staging path for the whole NodeStageVolume call.
+func TestNodeStageVolumeHoldsOffOrphanSweep(t *testing.T) {
+	root := t.TempDir()
+	stagingPath := filepath.Join(root, "kubernetes.io", "csi", "seaweedfs-csi-driver", "stagehash", globalMountSuffix)
+
+	ns := newTestNodeServer(t, nil)
+	ns.Driver.KubeletPluginsDir = root
+	ns.isMountPointFn = func(string) (bool, error) { return false, nil }
+	ns.mounterFactory = func(volumeID string, readOnly bool, driver *SeaweedFsDriver, volContext map[string]string) (Mounter, error) {
+		return mountFunc(func(target string) (Unmounter, error) {
+			old := time.Now().Add(-sweepGracePeriod - time.Minute)
+			if err := os.Chtimes(target, old, old); err != nil {
+				t.Fatalf("chtimes %s: %v", target, err)
+			}
+			ns.sweepOrphanGlobalMounts()
+			if _, err := os.Stat(target); err != nil {
+				t.Errorf("orphan sweep removed %s while it was being staged: %v", target, err)
+			}
+			return &fakeUnmounter{parent: &fakeMounter{}}, nil
+		}), nil
+	}
+
+	_, err := ns.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
+		VolumeId:          "/buckets/pvc-stage",
+		StagingTargetPath: stagingPath,
+		VolumeCapability:  &csi.VolumeCapability{},
+	})
+	if err != nil {
+		t.Fatalf("NodeStageVolume: %v", err)
 	}
 }

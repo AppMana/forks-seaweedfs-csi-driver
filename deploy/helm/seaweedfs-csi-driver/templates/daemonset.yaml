@@ -10,6 +10,7 @@ kind: DaemonSet
 apiVersion: apps/v1
 metadata:
   name: {{ template "seaweedfs-csi-driver.name" . }}-node
+  namespace: {{ template "seaweedfs-csi-driver.namespace" . }}
 spec:
   selector:
     matchLabels:
@@ -67,6 +68,15 @@ spec:
             - --topologyKeys={{ join "," . }}
             {{- end }}
             - --components=node
+            {{- with .Values.node.kubeletPluginsDir }}
+            - --kubeletPluginsDir={{ . }}
+            {{- end }}
+            {{- with .Values.node.mountStateDir }}
+            - --mountStateDir={{ . }}
+            {{- end }}
+            {{- with .Values.node.previousMountEndpoint }}
+            - --previousMountEndpoint={{ . }}
+            {{- end }}
             {{- with .Values.concurrentWriters }}
             - --concurrentWriters={{ . }}
             {{- end }}

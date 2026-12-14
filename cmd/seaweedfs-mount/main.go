@@ -67,7 +67,10 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mount", makePostHandler(manager.Mount))
+	mux.HandleFunc("/takeover", makePostHandler(manager.Takeover))
 	mux.HandleFunc("/unmount", makePostHandler(manager.Unmount))
+	mux.HandleFunc("/mounted", makePostHandler(manager.Mounted))
+	mux.HandleFunc("/list", makePostHandler(manager.List))
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -78,6 +81,8 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	go manager.RunWeedReplacement(ctx)
 
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {

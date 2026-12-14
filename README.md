@@ -1,7 +1,7 @@
 # SeaweedFS CSI driver fork: Windows nodes and recoverable mounts
 
 Fork of [seaweedfs/seaweedfs-csi-driver](https://github.com/seaweedfs/seaweedfs-csi-driver)
-(upstream base v1.4.34; the default branch keeps its original name,
+(upstream base v1.4.42; the default branch keeps its original name,
 `appmana/windows-v1.4.12`). The same driver and StorageClass serve Linux and **Windows**
 Kubernetes nodes, including cross-OS ReadWriteMany, and node mounts survive
 plugin and mount-daemon restarts. The `weed` binary inside the mount image

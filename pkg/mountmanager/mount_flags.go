@@ -91,6 +91,11 @@ func probeWeedMountFlags(binary string) (*weedMountFlags, error) {
 		first, _, _ := strings.Cut(strings.TrimSpace(string(help)), "\n")
 		return nil, fmt.Errorf("%s mount -h listed no flags (%v): %q", binary, err, first)
 	}
+	_, hasDir := defined["dir"]
+	_, hasFiler := defined["filer"]
+	if !hasDir && !hasFiler {
+		return nil, fmt.Errorf("%s mount -h listed neither -dir nor -filer", binary)
+	}
 
 	version := "unknown version"
 	if out, err := exec.CommandContext(ctx, binary, "version").Output(); err == nil {

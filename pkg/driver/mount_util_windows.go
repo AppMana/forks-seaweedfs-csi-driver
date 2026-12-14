@@ -47,6 +47,8 @@ func removeMountArtifact(path string) error {
 	return nil
 }
 
+var lazyUnmount = removeMountArtifact
+
 // isStagingPathHealthy checks if the staging path has a healthy WinFsp
 // mount: the path must be a reparse point and must be readable through
 // the mounted filesystem.

@@ -89,6 +89,10 @@ type fuseDaemon struct {
 	done chan struct{}
 }
 
+func (s *fuseMountService) MountForPod(target string) (Unmounter, error) {
+	return s.Mount(target)
+}
+
 func (s *fuseMountService) Mount(target string) (Unmounter, error) {
 	if err := os.MkdirAll(target, 0o755); err != nil {
 		return nil, err

@@ -2,10 +2,13 @@ package driver
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
-	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -27,6 +30,10 @@ type Volume struct {
 	localSocket string
 	driver      *SeaweedFsDriver
 
+	// mountEndpoint is the mount service that started the staging mount.
+	// It is empty for a mount adopted without a record of who started it.
+	mountEndpoint string
+
 	// Fields for health monitor recovery
 	// healthFailCount counts consecutive failed health checks; recovery
 	// fires only at defaultUnhealthyThreshold (one slow check under IO
@@ -40,6 +47,28 @@ type Volume struct {
 	publishPaths sync.Map          // targetPath (string) -> bool (readOnly)
 	volContext   map[string]string // volume context stored for re-staging
 	readOnly     bool              // FUSE-level readOnly flag
+	// podMounts holds the publish paths that are weed mounts of their own
+	// instead of binds of the staging mount: targetPath (string) -> *podMount
+	podMounts sync.Map
+	// deadMountDevices holds the publish paths whose repair has not
+	// finished, each with the device of the dead mount that the pod's
+	// containers still show: paths that recovery could not bind again, and
+	// pod mounts that the monitor stopped but could not mount again.
+	// targetPath (string) -> "major:minor"
+	deadMountDevices sync.Map
+	// mountStateStale marks a volume whose mount state on disk lags what it
+	// tracks: a record of deadMountDevices not saved yet, or a save that
+	// failed. The health monitor saves it again until a save succeeds.
+	mountStateStale atomic.Bool
+	// stagingLost marks a volume restored while only its pod binds were
+	// mounted; it publishes again once recovery re-stages it.
+	stagingLost bool
+	// adopted marks a mount found at staging after a plugin restart; its
+	// daemon is stopped only once a probe shows it dead.
+	adopted bool
+	// diskRecovered marks a volume reconstructed from kubelet's vol_data.json
+	// without mount-state ownership confirmation.
+	diskRecovered bool
 
 	// bindMountFn is used by Publish to perform the bind mount from the
 	// staging path to the pod-specific target path. Populated by the
@@ -47,12 +76,31 @@ type Volume struct {
 	bindMountFn BindMountFn
 }
 
+// podMount is a weed mount of a volume that serves a single pod at its
+// publish target. A pod gets one while other pods still use a staging mount
+// that belongs to a mount service the node plugin no longer mounts through.
+type podMount struct {
+	unmounter Unmounter
+	// mountEndpoint is the mount service that started the mount.
+	mountEndpoint string
+	// unix socket used to manage the mount
+	localSocket string
+	// device is the "major:minor" of the mount, which the pod's containers
+	// are given. Once the mount is dead it tells it apart from the other
+	// mounts in the containers. It is empty if it could not be read.
+	device string
+	// quotaFailed marks a mount whose quota could not be set and that
+	// could not be stopped either; a repeated publish sets the quota again.
+	quotaFailed bool
+}
+
 func NewVolume(volumeID string, mounter Mounter, driver *SeaweedFsDriver) *Volume {
 	return &Volume{
-		VolumeId:    volumeID,
-		mounter:     mounter,
-		localSocket: mountmanager.LocalSocketPath(driver.volumeSocketDir, volumeID),
-		driver:      driver,
+		VolumeId:      volumeID,
+		mounter:       mounter,
+		localSocket:   mountmanager.LocalSocketPath(driver.volumeSocketDir, volumeID),
+		driver:        driver,
+		mountEndpoint: driver.mountEndpoint,
 	}
 }
 
@@ -101,8 +149,23 @@ func (vol *Volume) Publish(stagingTargetPath string, targetPath string, readOnly
 	return bind(stagingTargetPath, targetPath, readOnly)
 }
 
+// Quota applies the capacity to every mount of the volume on the node.
 func (vol *Volume) Quota(sizeByte int64) error {
-	target := "passthrough:///" + vol.localSocket
+	err := setQuota(vol.localSocket, sizeByte)
+	vol.podMounts.Range(func(_, pm any) bool {
+		err = errors.Join(err, setQuota(pm.(*podMount).localSocket, sizeByte))
+		return true
+	})
+	return err
+}
+
+// quotaTimeout bounds a Configure call, which runs under the volume lock.
+const quotaTimeout = 30 * time.Second
+
+// setQuota tells the weed mount that listens on localSocket the capacity
+// of its collection.
+func setQuota(localSocket string, sizeByte int64) error {
+	target := "passthrough:///" + localSocket
 
 	clientConn, err := grpc.NewClient(target,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -120,8 +183,10 @@ func (vol *Volume) Quota(sizeByte int64) error {
 		sizeByte = 0
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), quotaTimeout)
+	defer cancel()
 	client := mount_pb.NewSeaweedMountClient(clientConn)
-	_, err = client.Configure(context.Background(), &mount_pb.ConfigureRequest{
+	_, err = client.Configure(ctx, &mount_pb.ConfigureRequest{
 		CollectionCapacity: sizeByte,
 	})
 	return err
@@ -175,35 +240,59 @@ func (vol *Volume) HasPublishPath(path string) bool {
 
 func (vol *Volume) RemovePublishPath(path string) {
 	vol.publishPaths.Delete(path)
+	vol.deadMountDevices.Delete(path)
+}
+
+func (vol *Volume) hasPodMounts() bool {
+	found := false
+	vol.podMounts.Range(func(_, _ any) bool {
+		found = true
+		return false
+	})
+	return found
+}
+
+// takeStagingMount makes vol track the staging mount of fresh, a volume
+// object that was staged at the same path in place of the mount vol had.
+// The publish paths and pod mounts of vol stay as they are.
+func (vol *Volume) takeStagingMount(fresh *Volume) {
+	vol.unmounter, vol.adopted = fresh.unmounter, false
+	vol.mountEndpoint, vol.volContext = fresh.mountEndpoint, fresh.volContext
+}
+
+// takePodMounts makes vol track the pod mounts of the volume object it
+// replaces. They outlive a staging mount: none of them depends on it. So
+// does an unfinished repair of one: the device that the pod's containers
+// still show.
+func (vol *Volume) takePodMounts(replaced *Volume) {
+	replaced.podMounts.Range(func(path, pm any) bool {
+		if readOnly, ok := replaced.publishPaths.Load(path); ok {
+			vol.publishPaths.Store(path, readOnly)
+		}
+		if device, ok := replaced.deadMountDevices.Load(path); ok {
+			vol.deadMountDevices.Store(path, device)
+		}
+		vol.podMounts.Store(path, pm)
+		return true
+	})
 }
 
 func (vol *Volume) Unstage(stagingTargetPath string) error {
 	glog.V(0).Infof("unmounting volume %s from %s", vol.VolumeId, stagingTargetPath)
 
-	if stagingTargetPath != vol.StagedPath && vol.StagedPath != "" {
-		glog.Warningf("staging path %s differs for volume %s at %s", stagingTargetPath, vol.VolumeId, vol.StagedPath)
+	stagingTargetPath = filepath.Clean(stagingTargetPath)
+	if vol.StagedPath != "" && stagingTargetPath != filepath.Clean(vol.StagedPath) {
+		return fmt.Errorf("staging path %s differs from %s for volume %s", stagingTargetPath, vol.StagedPath, vol.VolumeId)
 	}
-
-	if vol.unmounter == nil {
-		// This can happen when the volume was rebuilt from an existing staging path
-		// after a CSI driver restart. In this case, we need to force unmount.
-		glog.Infof("volume %s has no unmounter (rebuilt from existing mount), using force unmount", vol.VolumeId)
-
-		// Clean up using mount utilities. This will also handle unmounting.
-		if err := cleanupMountPoint(stagingTargetPath); err != nil {
-			glog.Errorf("error cleaning up mount point for volume %s: %v", vol.VolumeId, err)
-			return err
-		}
-	} else {
+	if vol.unmounter != nil {
 		if err := vol.unmounter.Unmount(); err != nil {
-			glog.Errorf("error unmounting volume during unstage: %s, err: %v", stagingTargetPath, err)
-			return err
+			return fmt.Errorf("unmounting volume %s during unstage: %w", vol.VolumeId, err)
 		}
-
-		if err := os.Remove(stagingTargetPath); err != nil && !os.IsNotExist(err) {
-			glog.Errorf("error removing staging path for volume %s at %s, err: %v", vol.VolumeId, stagingTargetPath, err)
-			return err
-		}
+	}
+	// A restarted mount service can acknowledge Unmount without knowing
+	// about the old FUSE mount. Verify that the staging path is detached.
+	if err := cleanupMountPoint(stagingTargetPath); err != nil {
+		return fmt.Errorf("cleaning up staging path %s for volume %s: %w", stagingTargetPath, vol.VolumeId, err)
 	}
 
 	// The mount at stagingTargetPath was removed; an in-flight probe's

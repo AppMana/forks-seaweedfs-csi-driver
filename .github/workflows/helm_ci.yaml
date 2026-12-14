@@ -3,10 +3,10 @@ name: "helm: lint and test charts"
 on:
   push:
     branches: [ master ]
-    paths: ['deploy/helm/seaweedfs-csi-driver/**']
+    paths: ['deploy/helm/seaweedfs-csi-driver/**', '.github/workflows/helm_ci.yaml']
   pull_request:
     branches: [ master ]
-    paths: ['deploy/helm/seaweedfs-csi-driver/**']
+    paths: ['deploy/helm/seaweedfs-csi-driver/**', '.github/workflows/helm_ci.yaml']
 
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.9'
+          python-version: '3.12'
           check-latest: true
 
       - name: Set up chart-testing
@@ -36,7 +36,7 @@ jobs:
       - name: Run chart-testing (list-changed)
         id: list-changed
         run: |
-          changed=$(ct list-changed --chart-dirs deploy/helm/seaweedfs-csi-driver/)
+          changed=$(ct list-changed --chart-dirs deploy/helm/)
           if [[ -n "$changed" ]]; then
             echo "::set-output name=changed::true"
           fi
@@ -68,10 +68,20 @@ jobs:
           fi
 
       - name: Run chart-testing (lint)
-        run: ct lint --all --validate-maintainers=false --chart-dirs deploy/helm/seaweedfs-csi-driver/
+        run: ct lint --all --validate-maintainers=false --chart-dirs deploy/helm/
 
       - name: Create kind cluster
         uses: helm/kind-action@v1.5.0
 
+      # A release commit bumps appVersion before its images are pushed, so
+      # install the chart with images built from this commit instead.
+      - name: Build and load the driver images
+        run: |
+          app_version=$(grep '^appVersion:' deploy/helm/seaweedfs-csi-driver/Chart.yaml | awk '{print $2}')
+          for name in seaweedfs-csi-driver seaweedfs-mount; do
+            docker build -t "chrislusf/$name:$app_version" -f "cmd/$name/Dockerfile" .
+            kind load docker-image "chrislusf/$name:$app_version" --name chart-testing
+          done
+
       - name: Run chart-testing (install)
-        run: ct install --all --chart-dirs deploy/helm/seaweedfs-csi-driver/
+        run: ct install --all --chart-dirs deploy/helm/

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"golang.org/x/sys/unix"
+	"k8s.io/mount-utils"
 )
 
 // remountInContainers fixes stale FUSE mounts inside pod containers after
@@ -35,38 +37,56 @@ import (
 // oldDevice is the "major:minor" string of the dead FUSE mount that was
 // at stagingPath before recovery. It is used to identify the
 // corresponding stale mount entry inside each container's mountinfo.
-func remountInContainers(publishPath, stagingPath, oldDevice string, readOnly bool) {
+// Other mounts in the container, of other volumes that may be dead as
+// well, are never touched. Neither is a mount with oldDevice that is not
+// dead: the kernel gives a device number out again once no mount of the
+// filesystem that had it is left, so such a mount was made later, maybe
+// for another volume.
+//
+// It returns how many dead container mounts of oldDevice it found but could
+// not replace. Their pods must be restarted to get the volume back.
+func remountInContainers(publishPath, stagingPath, oldDevice string, readOnly bool) (unreplaced int) {
 	podUID := extractPodUID(publishPath)
 	if podUID == "" {
 		glog.V(4).Infof("container remount: could not extract pod UID from %s", publishPath)
-		return
+		return 0
 	}
 
 	pids, err := findContainerPIDsForPod(podUID)
 	if err != nil {
 		glog.V(4).Infof("container remount: could not find container PIDs for pod %s: %v (hostPID may not be enabled)", podUID, err)
-		return
+		return 0
 	}
 	if len(pids) == 0 {
 		glog.V(4).Infof("container remount: no container PIDs found for pod %s", podUID)
-		return
+		return 0
 	}
 
 	for _, pid := range pids {
 		mounts, err := findContainerMountsByDevice(pid, oldDevice)
-		if err != nil || len(mounts) == 0 {
+		if err != nil {
+			// A process that exited since it was listed has no mounts left.
+			if !errors.Is(err, fs.ErrNotExist) {
+				glog.Warningf("container remount: could not read the mounts of container PID %d (pod %s): %v", pid, podUID, err)
+			}
 			continue
 		}
 
 		for _, m := range mounts {
+			if !containerMountDeadFn(pid, m.mountpoint) {
+				glog.Warningf("container remount: %s in container PID %d (pod %s) has device %s but is not dead; leaving it", m.mountpoint, pid, podUID, oldDevice)
+				continue
+			}
 			glog.Infof("container remount: fixing stale mount %s (subPath %q) in container PID %d (pod %s)", m.mountpoint, m.root, pid, podUID)
 			if err := remountViaSetns(pid, m.mountpoint, stagingPath, m.root, readOnly || m.readOnly()); err != nil {
 				glog.Warningf("container remount: failed to remount %s in PID %d: %v", m.mountpoint, pid, err)
+				unreplaced++
 			} else {
 				glog.Infof("container remount: successfully remounted %s in PID %d", m.mountpoint, pid)
 			}
 		}
 	}
+	return unreplaced
 }
 
 // containerMountProbeWait bounds the statfs probe of a container's FUSE
@@ -78,19 +98,6 @@ const containerMountProbeWait = 5 * time.Second
 // owns publishPath, each mount of the staged filesystem whose FUSE daemon is
 // gone with a fresh bind of the live staging mount, and returns how many it
 // replaced.
-//
-// It is level-triggered: it compares what each container holds now with
-// the staging mount, so it repairs a container no matter which event left
-// it on a dead mount. remountInContainers only finds container mounts by the
-// device of the staging mount a recovery replaces. A container whose mount
-// is older than that one, because kubelet unstaged and re-staged the volume
-// under the running pod or because a recovery could not reach it, is never
-// on that device, and stays on its dead mount through every later recovery.
-//
-// A container mount belongs to the staged filesystem when its mount source
-// names the same filer path. Only a mount on another device whose statfs
-// fails with a dead-connection errno is replaced, so the live mount, another
-// volume's mounts and a mount that is merely slow are never touched.
 func repairStaleContainerMounts(publishPath, stagingPath string) int {
 	podUID := extractPodUID(publishPath)
 	if podUID == "" {
@@ -139,9 +146,6 @@ func repairStaleContainerMounts(publishPath, stagingPath string) int {
 	return repaired
 }
 
-// sameFuseFilesystem reports whether two FUSE mount sources name the same
-// filesystem. weed mount's source is "<filer addresses>:<filer path>"; the
-// filer path identifies the volume even when the filer addresses differ.
 func sameFuseFilesystem(a, b string) bool {
 	if a == "" || b == "" {
 		return false
@@ -153,7 +157,6 @@ func sameFuseFilesystem(a, b string) bool {
 	return pa != "" && pa == pb
 }
 
-// fuseSourcePath returns the filer path of a weed mount source, or "".
 func fuseSourcePath(source string) string {
 	if i := strings.Index(source, ":/"); i >= 0 {
 		return source[i+1:]
@@ -161,8 +164,6 @@ func fuseSourcePath(source string) string {
 	return ""
 }
 
-// mountEntryAt returns the topmost mount at path in the mount namespace of
-// pid.
 func mountEntryAt(pid int, path string) (mountInfoEntry, error) {
 	entries, err := parseMountInfo(pid)
 	if err != nil {
@@ -179,6 +180,15 @@ func mountEntryAt(pid int, path string) (mountInfoEntry, error) {
 		return mountInfoEntry{}, fmt.Errorf("no mount at %s", path)
 	}
 	return top, nil
+}
+
+// containerMountDeadFn reports whether the mount at mountpoint in the mount
+// namespace of the process pid is dead: statfs, which a FUSE mount always
+// passes to its daemon, fails with a corrupted-mount errno. A probe that
+// does not finish in time proves nothing. Overridable in tests.
+var containerMountDeadFn = func(pid int, mountpoint string) bool {
+	err, probed := probeStatfs(fmt.Sprintf("/proc/%d/root%s", pid, mountpoint))
+	return probed && mount.IsCorruptedMnt(err)
 }
 
 // extractPodUID extracts the pod UID from a CSI publish path.
@@ -365,28 +375,6 @@ func unescapeMountField(s string) string {
 
 func isOctalDigit(c byte) bool { return c >= '0' && c <= '7' }
 
-// getMountDevice returns the "major:minor" device string for a mount
-// at the given path by parsing /proc/self/mountinfo.
-func getMountDevice(mountPath string) (string, error) {
-	entries, err := parseMountInfo(os.Getpid())
-	if err != nil {
-		return "", fmt.Errorf("parse self mountinfo: %w", err)
-	}
-
-	// Find the most specific (longest) matching mountpoint, since there
-	// may be nested mounts.
-	var best mountInfoEntry
-	for _, e := range entries {
-		if e.mountpoint == mountPath && len(e.mountpoint) >= len(best.mountpoint) {
-			best = e
-		}
-	}
-	if best.device == "" {
-		return "", fmt.Errorf("no mount entry found for %s", mountPath)
-	}
-	return best.device, nil
-}
-
 // findContainerMountsByDevice finds all mounts inside a container's
 // mount namespace whose device matches oldDevice and whose fstype is
 // FUSE. A single PVC can appear at multiple mount points in the same
@@ -430,6 +418,15 @@ func isStaleMount(err error) bool {
 	return false
 }
 
+// getMountDevice returns the "major:minor" device string of the topmost
+// mount at mountPath in this process's mount namespace.
+func getMountDevice(mountPath string) (string, error) {
+	entry, err := mountEntryAt(os.Getpid(), mountPath)
+	if err != nil {
+		return "", err
+	}
+	return entry.device, nil
+}
 // remountViaSetns enters a container's mount namespace using setns(2),
 // unmounts the stale FUSE mount, and creates a fresh bind mount from
 // the recovered staging path. The staging path is accessible from
@@ -447,12 +444,20 @@ func isStaleMount(err error) bool {
 // If readOnly is true, a second remount is performed with MS_RDONLY to
 // preserve the original read-only semantics of the volume mount.
 func remountViaSetns(containerPID int, containerMountPath, stagingPath, subPath string, readOnly bool) error {
-	// Pin this goroutine to the current OS thread for the duration of
-	// the namespace switch. No other goroutine will be scheduled on
-	// this thread, preventing accidental cross-namespace operations.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
+	done := make(chan error, 1)
+	go func() {
+		// Never unlocked: the thread exits with this goroutine, so the
+		// mount namespace, root and cwd that setns changes on it are not
+		// handed on to other goroutines.
+		runtime.LockOSThread()
+		done <- remountInContainerNamespace(containerPID, containerMountPath, stagingPath, subPath, readOnly)
+	}()
+	return <-done
+}
 
+// remountInContainerNamespace does the work of remountViaSetns on a locked
+// thread that is not reused.
+func remountInContainerNamespace(containerPID int, containerMountPath, stagingPath, subPath string, readOnly bool) error {
 	// Give this thread its own filesystem context (cwd, root, umask).
 	// Go threads share their fs_struct by default, and the kernel
 	// rejects setns(CLONE_NEWNS) when the calling thread shares its
@@ -505,10 +510,9 @@ func remountViaSetns(containerPID int, containerMountPath, stagingPath, subPath 
 	// ALWAYS restore our namespace before returning, even on error.
 	defer func() {
 		if restoreErr := unix.Setns(int(origNS.Fd()), unix.CLONE_NEWNS); restoreErr != nil {
-			// This is a critical error -- the goroutine is stuck in the
-			// wrong namespace. LockOSThread prevents it from affecting
-			// other goroutines, and the deferred UnlockOSThread will
-			// retire the thread. Log loudly.
+			// This is a critical error -- the thread is stuck in the
+			// wrong namespace. It exits with its goroutine, so no other
+			// goroutine runs there. Log loudly.
 			glog.Errorf("container remount: CRITICAL: failed to restore mount namespace: %v", restoreErr)
 		}
 	}()

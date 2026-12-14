@@ -21,7 +21,8 @@ func TestRecoveredStageMustBeHealthyBeforeRPCSuccess(t *testing.T) {
 	for _, operation := range []string{"stage", "publish"} {
 		for _, health := range []string{"healthy", "dead", "slow"} {
 			t.Run(operation+"/"+health, func(t *testing.T) {
-				ns := newTestNodeServer(t, &fakeMounter{})
+				fake := &fakeMounter{}
+				ns := newTestNodeServer(t, fake)
 				ns.Driver.name = "seaweedfs-csi-driver"
 				scanDir := filepath.Join(t.TempDir(), "plugins", "kubernetes.io", "csi")
 				volDir := filepath.Join(scanDir, ns.Driver.name, "hash")
@@ -43,10 +44,11 @@ func TestRecoveredStageMustBeHealthyBeforeRPCSuccess(t *testing.T) {
 					return health == "healthy"
 				}
 				binds := 0
+				cleanups := 0
 				value, _ := ns.volumes.Load("/buckets/pvc-test")
 				vol := value.(*Volume)
 				vol.bindMountFn = func(string, string, bool) error { binds++; return nil }
-				ns.cleanupStagingFn = func(string) error { t.Error("RPC tore down staging"); return nil }
+				ns.cleanupStagingFn = func(string) error { cleanups++; return nil }
 				capability := &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}, AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER}}
 				var err error
 				if operation == "stage" {
@@ -54,12 +56,20 @@ func TestRecoveredStageMustBeHealthyBeforeRPCSuccess(t *testing.T) {
 				} else {
 					_, err = ns.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: vol.VolumeId, StagingTargetPath: vol.StagedPath, TargetPath: filepath.Join(t.TempDir(), "publish"), VolumeCapability: capability})
 				}
+				replacesDeadStage := operation == "stage" && health == "dead"
 				want := codes.Unavailable
-				if health == "healthy" {
+				if health == "healthy" || replacesDeadStage {
 					want = codes.OK
 				}
 				if status.Code(err) != want {
 					t.Fatalf("RPC error=%v, want %v", err, want)
+				}
+				if replacesDeadStage {
+					if cleanups != 1 || fake.mountCalls != 1 {
+						t.Fatalf("dead stage replacement cleanups=%d mounts=%d, want 1 and 1", cleanups, fake.mountCalls)
+					}
+				} else if cleanups != 0 {
+					t.Fatalf("RPC tore down staging (%d cleanups)", cleanups)
 				}
 				if health != "healthy" && binds != 0 {
 					t.Fatalf("bound unreadable staging %d times", binds)

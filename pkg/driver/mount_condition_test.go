@@ -222,7 +222,10 @@ func TestHealthMonitorStopsHungMountOfRebuiltVolume(t *testing.T) {
 	if err := os.MkdirAll(stagingPath, 0755); err != nil {
 		t.Fatal(err)
 	}
-	vol := ns.rebuildVolumeFromStaging("vol-1", stagingPath)
+	vol, err := ns.rebuildVolumeFromStaging("vol-1", stagingPath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	vol.volContext = map[string]string{}
 	ns.volumes.Store("vol-1", vol)
 	// The hung weed mount answers nothing until it is stopped; its FUSE

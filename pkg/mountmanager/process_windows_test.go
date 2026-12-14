@@ -28,21 +28,19 @@ func TestConfigureCmdSetsProcessGroup(t *testing.T) {
 // child process: CTRL_BREAK_EVENT first, Kill as fallback, all within
 // the documented timeouts.
 func TestStopKillsChild(t *testing.T) {
-	cmd := exec.Command("powershell", "-NoProfile", "-Command", "Start-Sleep -Seconds 60")
+	cmd, output := newWeedCommand("powershell", []string{"-NoProfile", "-Command", "Start-Sleep -Seconds 60"}, "test")
 	configureCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting child: %v", err)
 	}
 
-	output := &processOutput{volumeID: "test"}
 	p := &weedMountProcess{
 		cmd:    cmd,
 		target: filepath.Join(t.TempDir(), "nonexistent-target"),
+		output: output,
 		exited: make(chan struct{}),
 		done:   make(chan struct{}),
-		output: output,
-		stdout: &lineWriter{output: output, stream: "stdout"},
-		stderr: &lineWriter{output: output, stream: "stderr"},
+		tail:   output[0].outTail,
 	}
 
 	if err := p.afterStart(); err != nil {
@@ -57,8 +55,6 @@ func TestStopKillsChild(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 
-	// stop allows 5s for graceful CTRL_BREAK + 1s after Kill; anything
-	// past that means the child survived.
 	if elapsed > 10*time.Second {
 		t.Fatalf("stop took %v, expected to finish within the supervisor timeouts", elapsed)
 	}

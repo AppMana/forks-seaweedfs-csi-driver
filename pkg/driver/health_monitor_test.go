@@ -96,6 +96,10 @@ func (m *stateMounter) Mount(target string) (Unmounter, error) {
 	return &stateUnmounter{state: m.state}, nil
 }
 
+func (m *stateMounter) MountForPod(target string) (Unmounter, error) {
+	return m.Mount(target)
+}
+
 type stateUnmounter struct{ state *fakeMountState }
 
 func (u *stateUnmounter) Unmount() error {
@@ -176,7 +180,10 @@ func TestHealthMonitorDetachesReconstructedDeadMount(t *testing.T) {
 	if err := os.MkdirAll(stagingPath, 0755); err != nil {
 		t.Fatalf("mkdir staging: %v", err)
 	}
-	vol := ns.rebuildVolumeFromStaging("vol-1", stagingPath)
+	vol, err := ns.rebuildVolumeFromStaging("vol-1", stagingPath, "")
+	if err != nil {
+		t.Fatalf("rebuildVolumeFromStaging: %v", err)
+	}
 	vol.volContext = map[string]string{}
 	ns.volumes.Store("vol-1", vol)
 	state.healthy.Store(false)
@@ -838,6 +845,53 @@ func TestHealthMonitorStillAbortsOnLiveMountpoint(t *testing.T) {
 	}
 	if state.stageCalls != 1 {
 		t.Errorf("expected no re-stage against a live mount, got %d", state.stageCalls)
+	}
+}
+
+// A mount adopted after a plugin restart keeps the mount-service unmounter,
+// but a failed health check alone must not stop a daemon that still answers.
+func TestHealthMonitorKeepsLiveAdoptedMount(t *testing.T) {
+	state := newFakeMountState()
+	ns := newNodeServerWithFakes(t, state)
+
+	root := t.TempDir()
+	stagingPath := filepath.Join(root, "staging")
+	volCtx := map[string]string{"collection": "c"}
+
+	vol, err := ns.stageNewVolume("vol-1", stagingPath, volCtx, false)
+	if err != nil {
+		t.Fatalf("stageNewVolume: %v", err)
+	}
+	vol.volContext = volCtx
+	vol.adopted = true
+	ns.volumes.Store("vol-1", vol)
+
+	origMountPoint := isLikelyNotMountPointFn
+	origStatfs := statfsFn
+	defer func() {
+		isLikelyNotMountPointFn = origMountPoint
+		statfsFn = origStatfs
+	}()
+
+	isLikelyNotMountPointFn = func(p string) (bool, error) {
+		if p == stagingPath {
+			return false, nil
+		}
+		return origMountPoint(p)
+	}
+	statfsFn = func(p string) error { return nil }
+	state.healthy.Store(false)
+
+	ns.checkAndRecoverVolumes()
+	ns.recoveryWg.Wait()
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.unstageCalls != 0 {
+		t.Errorf("stopped a live adopted mount through the mount service %d time(s)", state.unstageCalls)
+	}
+	if state.cleanupCalls != 0 {
+		t.Errorf("expected no cleanup against a live mount, got %d", state.cleanupCalls)
 	}
 }
 

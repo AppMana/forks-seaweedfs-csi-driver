@@ -1,11 +1,14 @@
 package driver
 
 import (
+	"errors"
 	"fmt"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/datalocality"
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
@@ -18,7 +21,25 @@ type Unmounter interface {
 
 type Mounter interface {
 	Mount(target string) (Unmounter, error)
+	// MountForPod mounts the volume once more, at the publish target of a
+	// single pod. The mount gets a local socket and a cache dir of its own,
+	// so it can run next to the other mounts of the volume on the node.
+	MountForPod(target string) (Unmounter, error)
 }
+
+// takeoverMounter is a Mounter that can also move a live mount of another
+// mount service to the current one.
+type takeoverMounter interface {
+	Mounter
+	// Takeover is Mount for a target that is a live mount of another mount
+	// service: the weed mount of the current service takes it over.
+	Takeover(target string) (Unmounter, error)
+	// TakeoverForPod is MountForPod for the pod mount of another mount
+	// service at target.
+	TakeoverForPod(target string) (Unmounter, error)
+}
+
+var _ takeoverMounter = (*mountServiceMounter)(nil)
 
 type mountServiceMounter struct {
 	driver     *SeaweedFsDriver
@@ -29,8 +50,12 @@ type mountServiceMounter struct {
 }
 
 type mountServiceUnmounter struct {
-	client   *mountmanager.Client
-	volumeID string
+	client     *mountmanager.Client
+	volumeID   string
+	targetPath string
+	// retired is set for a mount of a mount service other than the one
+	// the node plugin now mounts through.
+	retired bool
 }
 
 func newMounter(volumeID string, readOnly bool, driver *SeaweedFsDriver, volContext map[string]string) (Mounter, error) {
@@ -54,6 +79,65 @@ func newMounter(volumeID string, readOnly bool, driver *SeaweedFsDriver, volCont
 }
 
 func (m *mountServiceMounter) Mount(target string) (Unmounter, error) {
+	return m.mount(target, m.volumeID)
+}
+
+func (m *mountServiceMounter) MountForPod(target string) (Unmounter, error) {
+	return m.mount(target, podMountName(m.volumeID, target))
+}
+
+// podMountName is what the local socket and the cache dir of a pod's own
+// mount are named after. Those of the staging mount are named after the
+// volume ID alone.
+func podMountName(volumeID, target string) string {
+	return volumeID + "\x00" + filepath.Clean(target)
+}
+
+func (m *mountServiceMounter) Takeover(target string) (Unmounter, error) {
+	return m.takeover(target, m.volumeID)
+}
+
+func (m *mountServiceMounter) TakeoverForPod(target string) (Unmounter, error) {
+	return m.takeover(target, podMountName(m.volumeID, target))
+}
+
+// mount asks the mount service for a mount of the volume at target. The
+// mount's local socket and cache dir are named after name.
+func (m *mountServiceMounter) mount(target, name string) (Unmounter, error) {
+	req, err := m.mountRequest(target, name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = m.client.Mount(req); err != nil {
+		return nil, err
+	}
+	return m.unmounter(target), nil
+}
+
+// takeover asks the mount service to take over the live mount at target,
+// with the request that mount would send for a new mount of that name.
+func (m *mountServiceMounter) takeover(target, name string) (Unmounter, error) {
+	req, err := m.mountRequest(target, name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = m.client.Takeover(req); err != nil {
+		return nil, err
+	}
+	return m.unmounter(target), nil
+}
+
+func (m *mountServiceMounter) unmounter(target string) Unmounter {
+	return &mountServiceUnmounter{
+		client:     m.client,
+		volumeID:   m.volumeID,
+		targetPath: target,
+	}
+}
+
+// mountRequest builds the request for a mount of the volume at target. The
+// mount's local socket and cache dir are named after name.
+func (m *mountServiceMounter) mountRequest(target, name string) (*mountmanager.MountRequest, error) {
 	if target == "" {
 		return nil, fmt.Errorf("target path is required")
 	}
@@ -63,15 +147,15 @@ func (m *mountServiceMounter) Mount(target string) (Unmounter, error) {
 		filers[i] = string(address)
 	}
 
-	cacheDir := GetCacheDir(m.driver.CacheDir, m.volumeID)
-	localSocket := GetLocalSocket(m.driver.volumeSocketDir, m.volumeID)
+	cacheDir := GetCacheDir(m.driver.CacheDir, name)
+	localSocket := GetLocalSocket(m.driver.volumeSocketDir, name)
 
 	args, err := m.buildMountArgs(target, cacheDir, localSocket, filers)
 	if err != nil {
 		return nil, err
 	}
 
-	req := &mountmanager.MountRequest{
+	return &mountmanager.MountRequest{
 		VolumeID:    m.volumeID,
 		TargetPath:  target,
 		CacheDir:    cacheDir,
@@ -80,22 +164,26 @@ func (m *mountServiceMounter) Mount(target string) (Unmounter, error) {
 		// The mount service drops flags its weed does not define unless
 		// they are required; this build's list reaches older services too.
 		RequiredFlags: mountmanager.RequiredMountFlags,
-	}
-
-	_, err = m.client.Mount(req)
-	if err != nil {
-		return nil, err
-	}
-
-	return &mountServiceUnmounter{
-		client:   m.client,
-		volumeID: m.volumeID,
 	}, nil
 }
 
 func (u *mountServiceUnmounter) Unmount() error {
-	_, err := u.client.Unmount(&mountmanager.UnmountRequest{VolumeID: u.volumeID})
+	_, err := u.client.Unmount(&mountmanager.UnmountRequest{VolumeID: u.volumeID, TargetPath: u.targetPath})
+	if err != nil && u.retired && isNotListening(err) {
+		// A request to the current mount service is retried until the
+		// service is back. A retired one that no longer listens may never
+		// be, and it can stop nothing. The callers go on to check the mount
+		// on the host, as they do after a mount service restart.
+		glog.Warningf("the mount service that mounted volume %s at %s is gone: %v", u.volumeID, u.targetPath, err)
+		return nil
+	}
 	return err
+}
+
+// isNotListening reports whether a mount service request failed because
+// its socket is missing or nothing accepts connections on it.
+func isNotListening(err error) bool {
+	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func (m *mountServiceMounter) buildMountArgs(targetPath, cacheDir, localSocket string, filers []string) ([]string, error) {

@@ -1,16 +1,16 @@
 # SEAWEEDFS_COMMIT matches the build workflow; go.mod is the CSI API dependency.
 # Update via: docker build --build-arg SEAWEEDFS_COMMIT=<hash> ...
 ARG SEAWEEDFS_REPO=https://github.com/AppMana/forks-seaweedfs
-ARG SEAWEEDFS_COMMIT=5262474617fe0f0814f0ec87ae85af019b668337
+ARG SEAWEEDFS_COMMIT=f3355a5cda1af992f3bca57772fdae64b2f03b33
 ARG GO_FUSE_REPO=https://github.com/AppMana/forks-go-fuse
 ARG GO_FUSE_BRANCH=appmana/windows-compile
-ARG GO_FUSE_COMMIT=ee4fb2f73956e336d851e77993fcb3702e38e62c
+ARG GO_FUSE_COMMIT=7114a9ea6aeb9e6360aa05333f531be36bf36248
 ARG PAYLOAD_STAGE=builder
 
 # Stay on the native build platform and cross-compile from there. Running the
 # toolchain under QEMU for every target architecture is slow and makes the git
 # clone below fail with "cannot pread pack file: Bad address".
-FROM --platform=$BUILDPLATFORM golang:1.26.6-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 
 RUN apk add git
 

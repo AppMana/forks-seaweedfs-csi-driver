@@ -33,3 +33,10 @@ func LocalSocketPathForHash(baseDir, volumeHash string) string {
 	}
 	return filepath.Join(baseDir, fmt.Sprintf("seaweedfs-mount-%s.sock", volumeHash[:16])) // 16 hex chars = 64 bits
 }
+
+// HandoverSocketPath returns the unix socket on which a weed mount that
+// listens on localSocket answers a new weed mount that wants to take its
+// mount over. It is the local socket with ".handover.sock" for ".sock".
+func HandoverSocketPath(localSocket string) string {
+	return strings.TrimSuffix(localSocket, ".sock") + ".handover.sock"
+}

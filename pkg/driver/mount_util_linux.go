@@ -149,9 +149,12 @@ func cleanupStaleStagingPath(stagingPath string) error {
 	// FUSE mount is still alive (EBUSY because pods or bind mounts still
 	// pin it), and silently dropping the error is what lets the
 	// post-unmount cleanup hide an unsuccessful detach.
-	unmountErr := mountutil.Unmount(stagingPath)
-	if unmountErr != nil {
-		glog.Warningf("unmount staging path %s failed: %v", stagingPath, unmountErr)
+	var unmountErr error
+	if isMnt, err := mountutil.IsMountPoint(stagingPath); isMnt || (err != nil && !os.IsNotExist(err)) {
+		unmountErr = mountutil.Unmount(stagingPath)
+		if unmountErr != nil {
+			glog.Warningf("unmount staging path %s failed: %v", stagingPath, unmountErr)
+		}
 	}
 
 	// Use Lstat so a leftover dangling symlink at stagingPath is still

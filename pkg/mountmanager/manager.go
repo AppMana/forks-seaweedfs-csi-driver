@@ -4,30 +4,53 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
 
+var startWeedMount = startWeedMountProcess
+
+// statfsTimeout bounds the statfs that tells a mount served by another weed
+// mount process from a dead one when a weed mount process has exited.
+var statfsTimeout = 2 * time.Second
+
 // Manager owns weed mount processes and exposes helpers to start and stop them.
+//
+// Mounts are keyed by target path, so a volume can be mounted at several
+// targets at once, each by its own weed mount process. Operations on one
+// volume are serialized, and so are operations on one target; the volume
+// lock is always taken before the target lock. A mount can move to another
+// weed binary in place; see replace.
 type Manager struct {
 	weedBinary string
 
 	// procRoot is where process file descriptors are read from.
 	procRoot string
 
-	mu     sync.Mutex
-	mounts map[string]*mountEntry
-	locks  *keyMutex
+	// mu guards mounts and the process and successor of every entry. Those
+	// two change only while the volume lock and the target lock of the entry
+	// are held as well, and mu is always taken after them.
+	mu          sync.Mutex
+	mounts      map[string]*mountEntry // keyed by the cleaned target path
+	volumeLocks *keyMutex
+	targetLocks *keyMutex
 
-	// flags caches which flags weedBinary's mount command defines; the
-	// binary does not change while the mount service runs.
-	flagsMu sync.Mutex
-	flags   *weedMountFlags
+	// flags caches which flags weedBinary's mount command defines.
+	flagsMu   sync.Mutex
+	flags     *weedMountFlags
+	flagsPath string
+	flagsInfo os.FileInfo
+
+	replaceState
 }
 
 // Config configures a Manager instance.
@@ -41,12 +64,13 @@ func NewManager(cfg Config) *Manager {
 	if binary == "" {
 		binary = DefaultWeedBinary
 	}
-	binary = resolveWeedBinary(binary)
+	binary = normalizeWeedBinary(binary)
 	return &Manager{
-		weedBinary: binary,
-		procRoot:   "/proc",
-		mounts:     make(map[string]*mountEntry),
-		locks:      newKeyMutex(),
+		weedBinary:  binary,
+		procRoot:    "/proc",
+		mounts:      make(map[string]*mountEntry),
+		volumeLocks: newKeyMutex(),
+		targetLocks: newKeyMutex(),
 	}
 }
 
@@ -56,20 +80,28 @@ func NewManager(cfg Config) *Manager {
 func (m *Manager) mountFlags() *weedMountFlags {
 	m.flagsMu.Lock()
 	defer m.flagsMu.Unlock()
-	if m.flags != nil {
+	probeTarget := m.weedBinary
+	var info os.FileInfo
+	if resolved, resolvedInfo, err := resolveWeedBinary(m.weedBinary); err == nil {
+		probeTarget, info = resolved, resolvedInfo
+	}
+	if m.flags != nil && m.flagsPath == probeTarget && (info == nil || m.flagsInfo == nil || sameBinary(m.flagsInfo, info)) {
 		return m.flags
 	}
-	flags, err := probeWeedMountFlags(m.weedBinary)
+	flags, err := probeWeedMountFlags(probeTarget)
 	if err != nil {
 		glog.Warningf("cannot read the flags weed mount defines; passing mount arguments through unfiltered: %v", err)
 		return nil
 	}
 	glog.Infof("weed mount (%s) defines %d flags", flags.version, len(flags.defined))
-	m.flags = flags
+	m.flags, m.flagsPath, m.flagsInfo = flags, probeTarget, info
 	return flags
 }
 
-// Mount starts a weed mount process using the provided request.
+// Mount starts a weed mount process using the provided request. Mounting a
+// volume again at the target where it is mounted is a no-op. A volume can
+// also be mounted at other targets, but each of its mounts needs its own
+// local socket and cache directory.
 func (m *Manager) Mount(req *MountRequest) (*MountResponse, error) {
 	if req == nil {
 		return nil, errors.New("mount request is nil")
@@ -77,71 +109,129 @@ func (m *Manager) Mount(req *MountRequest) (*MountResponse, error) {
 	if err := validateMountRequest(req); err != nil {
 		return nil, err
 	}
+	target := filepath.Clean(req.TargetPath)
 
-	lock := m.locks.get(req.VolumeID)
-	lock.Lock()
-	defer lock.Unlock()
+	volumeLock := m.volumeLocks.get(req.VolumeID)
+	volumeLock.Lock()
+	defer volumeLock.Unlock()
+	targetLock := m.targetLocks.get(target)
+	targetLock.Lock()
+	defer targetLock.Unlock()
 
-	if entry := m.getMount(req.VolumeID); entry != nil {
-		// If the previous weed mount process has died, the entry is
-		// stale and the FUSE mount is dead. Tear down the stale entry
-		// so we can start a fresh process; otherwise we would falsely
-		// report "already mounted" and a CSI-driver recovery would
-		// silently bind-mount onto a dead path. See seaweedfs/seaweedfs-csi-driver#261.
+	if entry := m.getMount(target); entry != nil {
 		select {
 		case <-entry.process.exited:
-			glog.Warningf("volume %s previous weed mount process has exited; replacing stale entry with a fresh mount", req.VolumeID)
-			// Wait for wait()'s post-exit cleanup (FUSE unmount) to finish
-			// so ensureTargetClean below sees a quiescent path.
-			<-entry.process.done
-			m.removeMount(req.VolumeID)
-		default:
-			if entry.targetPath == req.TargetPath {
-				glog.Infof("volume %s already mounted at %s", req.VolumeID, req.TargetPath)
-				return &MountResponse{LocalSocket: entry.localSocket}, nil
+			if s := liveSuccessor(entry); s != nil {
+				return nil, errTakeoverInProgress(target, s)
 			}
-			return nil, fmt.Errorf("volume %s already mounted at %s", req.VolumeID, entry.targetPath)
+			glog.Warningf("volume %s previous weed mount process at %s has exited; replacing stale entry with a fresh mount", entry.volumeID, target)
+			<-entry.process.done
+			m.removeMount(target, entry)
+		default:
+			if entry.volumeID != req.VolumeID {
+				return nil, fmt.Errorf("target %s is already mounted by volume %s", target, entry.volumeID)
+			}
+			if entry.process.takingOver.Load() {
+				return nil, errTakeoverInProgress(target, entry.process)
+			}
+			if entry.successor != nil && liveSuccessor(entry) == nil {
+				return nil, errTakeoverInProgress(target, entry.process)
+			}
+			glog.Infof("volume %s already mounted at %s", req.VolumeID, target)
+			return &MountResponse{LocalSocket: entry.localSocket}, nil
 		}
 	}
 
-	entry, err := m.startMount(req)
+	if err := m.reclaimResources(req); err != nil {
+		return nil, err
+	}
+
+	entry, err := m.startMount(req, target)
 	if err != nil {
 		return nil, err
 	}
 
 	m.mu.Lock()
-	m.mounts[req.VolumeID] = entry
+	m.mounts[target] = entry
 	m.mu.Unlock()
 
-	// Proactively clear the entry once the weed mount process exits,
-	// even if Unmount is never called. Without this, a process that
-	// crashes on its own (e.g. backend errors) leaves a stale entry
-	// that fools later Mount calls into reporting success without
-	// starting a new process.
-	go m.watchProcessExit(req.VolumeID, entry)
+	go m.watchProcessExit(target, entry, entry.process)
 
-	glog.Infof("started weed mount process for volume %s at %s", req.VolumeID, req.TargetPath)
+	glog.Infof("started weed mount process for volume %s at %s", req.VolumeID, target)
 	return &MountResponse{LocalSocket: entry.localSocket}, nil
 }
 
-// watchProcessExit removes the entry for volumeID once its weed mount
-// process has finished exiting. It is safe to run concurrently with
-// Unmount: if Unmount has already removed the entry (or replaced it
-// with a fresh mount), the identity check ensures we leave the new
-// entry alone.
-func (m *Manager) watchProcessExit(volumeID string, entry *mountEntry) {
-	<-entry.process.done
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existing, ok := m.mounts[volumeID]; ok && existing == entry {
-		delete(m.mounts, volumeID)
-		// See removeMount: do not delete the per-volume lock — a
-		// concurrent Mount/Unmount may still be holding it.
-		glog.Infof("removed mount entry for volume %s after weed mount process exited (target: %s)", volumeID, entry.targetPath)
+func (m *Manager) reclaimResources(req *MountRequest) error {
+	socket := filepath.Clean(req.LocalSocket)
+	cacheDir := filepath.Clean(req.CacheDir)
+
+	type staleMount struct {
+		target string
+		entry  *mountEntry
 	}
+	var stale []staleMount
+
+	m.mu.Lock()
+	for target, entry := range m.mounts {
+		var resource string
+		switch {
+		case filepath.Clean(entry.localSocket) == socket:
+			resource = "local socket " + socket
+		case filepath.Clean(entry.cacheDir) == cacheDir:
+			resource = "cache dir " + cacheDir
+		default:
+			continue
+		}
+		select {
+		case <-entry.process.exited:
+			if liveSuccessor(entry) == nil {
+				stale = append(stale, staleMount{target: target, entry: entry})
+				continue
+			}
+			m.mu.Unlock()
+			return fmt.Errorf("volume %s mounted at %s already uses %s; each mount needs its own local socket and cache dir", entry.volumeID, target, resource)
+		default:
+			m.mu.Unlock()
+			return fmt.Errorf("volume %s mounted at %s already uses %s; each mount needs its own local socket and cache dir", entry.volumeID, target, resource)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, s := range stale {
+		glog.Warningf("volume %s previous weed mount process at %s has exited; dropping its entry to reuse its local socket and cache dir", s.entry.volumeID, s.target)
+		<-s.entry.process.done
+		m.removeMount(s.target, s.entry)
+	}
+	return nil
 }
 
-// Unmount terminates the weed mount process associated with the provided request.
+func (m *Manager) watchProcessExit(target string, entry *mountEntry, process *weedMountProcess) {
+	<-process.done
+	volumeLock := m.volumeLocks.get(entry.volumeID)
+	volumeLock.Lock()
+	defer volumeLock.Unlock()
+	targetLock := m.targetLocks.get(target)
+	targetLock.Lock()
+	defer targetLock.Unlock()
+
+	m.mu.Lock()
+	if m.mounts[target] != entry || entry.process != process {
+		m.mu.Unlock()
+		return
+	}
+	if s := liveSuccessor(entry); s != nil {
+		m.mu.Unlock()
+		if process.handedOver && servesHandover(s) {
+			m.promoteServing(target, entry, process, s)
+		}
+		return
+	}
+	delete(m.mounts, target)
+	m.mu.Unlock()
+	glog.Infof("removed mount entry for volume %s at %s after weed mount process exited", entry.volumeID, target)
+}
+
+// Unmount terminates the weed mount process at the requested target.
 func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 	if req == nil {
 		return nil, errors.New("unmount request is nil")
@@ -150,65 +240,183 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 		return nil, errors.New("volumeId is required")
 	}
 
-	lock := m.locks.get(req.VolumeID)
-	lock.Lock()
-	defer lock.Unlock()
+	volumeLock := m.volumeLocks.get(req.VolumeID)
+	volumeLock.Lock()
+	defer volumeLock.Unlock()
 
-	// Use getMount first to check if mounted, only remove from state after cleanup succeeds
-	entry := m.getMount(req.VolumeID)
+	target := req.TargetPath
+	if target == "" {
+		targets := m.targetsOf(req.VolumeID)
+		switch len(targets) {
+		case 0:
+			glog.Infof("volume %s not mounted", req.VolumeID)
+			return &UnmountResponse{}, nil
+		case 1:
+			target = targets[0]
+		default:
+			return nil, fmt.Errorf("volume %s is mounted at %s; the unmount request must name the targetPath", req.VolumeID, strings.Join(targets, ", "))
+		}
+	}
+	target = filepath.Clean(target)
+
+	targetLock := m.targetLocks.get(target)
+	targetLock.Lock()
+	defer targetLock.Unlock()
+
+	entry := m.getMount(target)
 	if entry == nil {
-		glog.Infof("volume %s not mounted", req.VolumeID)
+		glog.Infof("volume %s not mounted at %s", req.VolumeID, target)
 		return &UnmountResponse{}, nil
 	}
+	if entry.volumeID != req.VolumeID {
+		if req.TargetPath == "" {
+			glog.Infof("volume %s not mounted", req.VolumeID)
+			return &UnmountResponse{}, nil
+		}
+		return nil, fmt.Errorf("target %s is mounted by volume %s, not %s", target, entry.volumeID, req.VolumeID)
+	}
 
-	// Note: We don't explicitly unmount here because weedMountProcess.wait()
-	// handles the unmount when the process terminates (either gracefully or forcefully).
-	// This centralizes unmount logic and avoids potential race conditions.
+	successor := entry.successor
+	if successor != nil {
+		if err := successor.stop(); err != nil {
+			return nil, err
+		}
+	}
+
 	if err := entry.process.stop(); err != nil {
 		return nil, err
 	}
+	if successor != nil && entry.process.handedOver && !answersHandover(entry.process.handoverSocket) {
+		unmountAfterExit(target)
+	}
 
-	// Remove cache dir only after process has been successfully stopped
 	if err := os.RemoveAll(entry.cacheDir); err != nil {
 		glog.Warningf("failed to remove cache dir %s for volume %s: %v", entry.cacheDir, req.VolumeID, err)
 	}
 
-	// Only remove from state after all cleanup operations succeeded
-	m.removeMount(req.VolumeID)
+	m.removeMount(target, entry)
 
-	glog.Infof("stopped weed mount process for volume %s at %s", req.VolumeID, entry.targetPath)
+	glog.Infof("stopped weed mount process for volume %s at %s", req.VolumeID, target)
 	return &UnmountResponse{}, nil
 }
 
-func (m *Manager) getMount(volumeID string) *mountEntry {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.mounts[volumeID]
+// Mounted reports whether this service runs a weed mount process for the
+// volume at the target.
+func (m *Manager) Mounted(req *MountedRequest) (*MountedResponse, error) {
+	if req == nil {
+		return nil, errors.New("mounted request is nil")
+	}
+	if req.VolumeID == "" {
+		return nil, errors.New("volumeId is required")
+	}
+	if req.TargetPath == "" {
+		return nil, errors.New("targetPath is required")
+	}
+
+	volumeLock := m.volumeLocks.get(req.VolumeID)
+	volumeLock.Lock()
+	defer volumeLock.Unlock()
+
+	entry := m.getMount(filepath.Clean(req.TargetPath))
+	if entry == nil || entry.volumeID != req.VolumeID {
+		return &MountedResponse{}, nil
+	}
+	select {
+	case <-entry.process.exited:
+		if liveSuccessor(entry) != nil {
+			return &MountedResponse{TakingOver: true}, nil
+		}
+		return &MountedResponse{}, nil
+	default:
+		if entry.process.takingOver.Load() {
+			return &MountedResponse{TakingOver: true}, nil
+		}
+		if entry.successor != nil && liveSuccessor(entry) == nil {
+			return &MountedResponse{TakingOver: true}, nil
+		}
+		return &MountedResponse{Mounted: true}, nil
+	}
 }
 
-func (m *Manager) removeMount(volumeID string) *mountEntry {
+// List returns the mounts the service holds.
+func (m *Manager) List(*ListRequest) (*ListResponse, error) {
+	resp := &ListResponse{Mounts: []ListedMount{}}
+	if binary, _, err := resolveWeedBinary(m.weedBinary); err == nil {
+		resp.WeedBinary = binary
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	entry := m.mounts[volumeID]
-	delete(m.mounts, volumeID)
-	// Intentionally do NOT delete the per-volume lock here. If a caller
-	// is still holding the lock from m.locks.get(volumeID), deleting it
-	// would let a concurrent caller receive a brand-new lock from the
-	// next m.locks.get() and enter the critical section in parallel —
-	// splitting Mount/Unmount serialization for the same volume. The
-	// lock map grows by one entry per ever-mounted volume, which is
-	// negligible for the manager's lifetime.
-	return entry
+	for target, entry := range m.mounts {
+		listed := ListedMount{VolumeID: entry.volumeID, TargetPath: target, WeedBinary: entry.process.binary}
+		select {
+		case <-entry.process.exited:
+			successor := liveSuccessor(entry)
+			if successor == nil {
+				continue
+			}
+			listed.WeedBinary, listed.Replacing = successor.binary, true
+		default:
+			listed.Replacing = liveSuccessor(entry) != nil
+		}
+		resp.Mounts = append(resp.Mounts, listed)
+	}
+	slices.SortFunc(resp.Mounts, func(a, b ListedMount) int { return strings.Compare(a.TargetPath, b.TargetPath) })
+	return resp, nil
 }
 
-func (m *Manager) startMount(req *MountRequest) (*mountEntry, error) {
+func errTakeoverInProgress(target string, process *weedMountProcess) error {
+	return fmt.Errorf("a takeover of %s (weed mount pid %d) is still in progress", target, process.cmd.Process.Pid)
+}
+
+func liveSuccessor(entry *mountEntry) *weedMountProcess {
+	s := entry.successor
+	if s == nil {
+		return nil
+	}
+	select {
+	case <-s.exited:
+		return nil
+	default:
+		return s
+	}
+}
+
+func (m *Manager) getMount(target string) *mountEntry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.mounts[target]
+}
+
+func (m *Manager) targetsOf(volumeID string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var targets []string
+	for target, entry := range m.mounts {
+		if entry.volumeID == volumeID {
+			targets = append(targets, target)
+		}
+	}
+	slices.Sort(targets)
+	return targets
+}
+
+func (m *Manager) removeMount(target string, entry *mountEntry) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mounts[target] != entry {
+		return false
+	}
+	delete(m.mounts, target)
+	return true
+}
+
+func (m *Manager) startMount(req *MountRequest, target string) (*mountEntry, error) {
 	args := req.MountArgs
 	if len(args) == 0 {
 		return nil, errors.New("mountArgs is required")
 	}
-	// The node plugin assembles the arguments and may be a newer build than
-	// this service's weed: drop optional flags weed does not define and
-	// refuse required ones, before touching the target.
+	// Drop optional flags weed does not define and refuse required ones before
+	// touching the target.
 	if flags := m.mountFlags(); flags != nil {
 		filtered, err := filterMountArgs(req.VolumeID, args, flags, req.RequiredFlags)
 		if err != nil {
@@ -217,8 +425,7 @@ func (m *Manager) startMount(req *MountRequest) (*mountEntry, error) {
 		args = filtered
 	}
 
-	targetPath := req.TargetPath
-	if err := ensureTargetClean(targetPath); err != nil {
+	if err := ensureTargetClean(target); err != nil {
 		return nil, err
 	}
 
@@ -235,7 +442,7 @@ func (m *Manager) startMount(req *MountRequest) (*mountEntry, error) {
 		return nil, errors.New("localSocket is required")
 	}
 
-	process, err := startWeedMount(m.weedBinary, args, targetPath, req.VolumeID)
+	process, err := startWeedMount(m.weedBinary, args, target, req.VolumeID, localSocket)
 	if err != nil {
 		return nil, err
 	}
@@ -243,9 +450,10 @@ func (m *Manager) startMount(req *MountRequest) (*mountEntry, error) {
 
 	return &mountEntry{
 		volumeID:    req.VolumeID,
-		targetPath:  targetPath,
+		targetPath:  target,
 		cacheDir:    cacheDir,
 		localSocket: localSocket,
+		args:        slices.Clone(args),
 		process:     process,
 	}, nil
 }
@@ -274,85 +482,51 @@ type mountEntry struct {
 	targetPath  string
 	cacheDir    string
 	localSocket string
+	args        []string
 	process     *weedMountProcess
+	successor   *weedMountProcess
 }
 
 type weedMountProcess struct {
-	cmd    *exec.Cmd
-	target string
-	// exited is closed as soon as cmd.Wait() returns, so callers can
-	// detect that the weed mount process is gone without waiting for
-	// the post-exit FUSE unmount step.
-	exited chan struct{}
-	// done is closed after wait() finishes its full cleanup (including
-	// the cleanup of the dead mount point at the target).
-	done chan struct{}
+	cmd            *exec.Cmd
+	target         string
+	output         []*logForwarder
+	exited         chan struct{}
+	exitErr        error
+	done           chan struct{}
+	takingOver     atomic.Bool
+	handedOver     bool
+	handoverSocket string
+	statfs         func(string) error
+	statfsWait     time.Duration
+	tail           *outputTail
+	binary         string
+	binaryInfo     os.FileInfo
 
-	// output logs the process's stdout and stderr and keeps their first
-	// and last lines; exitErr is cmd.Wait's result. Both are complete once
-	// exited is closed.
-	output  *processOutput
-	stdout  *lineWriter
-	stderr  *lineWriter
-	exitErr error
-
-	// platformProcess holds per-OS supervision state (e.g. the Windows
-	// job object handle). It is a zero-size struct on Linux.
 	platformProcess
 }
 
-var startWeedMount = startWeedMountProcess
+const weedOutputWaitDelay = 3 * time.Second
 
-// mountWaitTimeout bounds how long a running weed mount may take to bring
-// the mount up.
-const mountWaitTimeout = 10 * time.Second
-
-// outputWaitDelay bounds how long Wait keeps reading output after weed
-// mount exits, should anything it started still hold its stdout or stderr.
-const outputWaitDelay = 2 * time.Second
-
-func startWeedMountProcess(command string, args []string, target string, volumeID string) (*weedMountProcess, error) {
+func newWeedCommand(command string, args []string, volumeID string) (*exec.Cmd, []*logForwarder) {
 	cmd := exec.Command(command, args...)
-	configureCmd(cmd)
-
-	// Log stdout/stderr with the volume ID prefix, and keep the lines that
-	// explain an exit before the mount comes up.
-	output := &processOutput{volumeID: volumeID}
-	stdout := &lineWriter{output: output, stream: "stdout"}
-	stderr := &lineWriter{output: output, stream: "stderr"}
+	stdout := newLogForwarder(volumeID, "stdout")
+	stderr := newLogForwarder(volumeID, "stderr")
+	tail := &outputTail{}
+	stdout.outTail, stderr.outTail = tail, tail
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	cmd.WaitDelay = outputWaitDelay
+	cmd.WaitDelay = weedOutputWaitDelay
+	return cmd, []*logForwarder{stdout, stderr}
+}
 
-	glog.V(0).Infof("[%s] Starting weed mount: %s %s", volumeID, command, strings.Join(args, " "))
-
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("starting weed mount: %w", err)
+func startWeedMountProcess(command string, args []string, target string, volumeID string, localSocket string) (*weedMountProcess, error) {
+	process, err := spawnWeedMount(command, "", args, target, volumeID, localSocket, false)
+	if err != nil {
+		return nil, err
 	}
 
-	process := &weedMountProcess{
-		cmd:    cmd,
-		target: target,
-		exited: make(chan struct{}),
-		done:   make(chan struct{}),
-		output: output,
-		stdout: stdout,
-		stderr: stderr,
-	}
-
-	if err := process.afterStart(); err != nil {
-		glog.Warningf("[%s] post-start process supervision setup failed: %v", volumeID, err)
-	}
-
-	go process.wait()
-
-	if err := waitForMount(target, mountWaitTimeout, process.exited); err != nil {
-		if errors.Is(err, errProcessExited) {
-			// Report the exit now rather than waiting out the timeout;
-			// wait() is already cleaning up the target.
-			<-process.done
-			return nil, process.exitedBeforeMount()
-		}
+	if err := waitForMount(target, 10*time.Second, process); err != nil {
 		if stopErr := process.stop(); stopErr != nil {
 			glog.Warningf("[%s] failed to stop mount process after mount wait failure: %v", volumeID, stopErr)
 		}
@@ -362,129 +536,278 @@ func startWeedMountProcess(command string, args []string, target string, volumeI
 	return process, nil
 }
 
-// errProcessExited is returned by waitForMount when the weed mount process
-// exits before the mount comes up.
-var errProcessExited = errors.New("weed mount process exited")
-
-// exitedBeforeMount describes a weed mount process that exited before its
-// mount came up: its exit status and the first and last lines it printed.
-func (p *weedMountProcess) exitedBeforeMount() error {
-	status := "exit status 0"
-	if p.exitErr != nil {
-		status = p.exitErr.Error()
+func formatEarlyExitError(path string, process *weedMountProcess) error {
+	tail := process.tail.String()
+	if process.exitErr != nil {
+		if tail != "" {
+			return fmt.Errorf("weed mount exited before %s was mounted (%w):\n%s", path, process.exitErr, tail)
+		}
+		return fmt.Errorf("weed mount exited before %s was mounted: %w", path, process.exitErr)
 	}
-	return fmt.Errorf("weed mount exited before mounting %s (%s): %s", p.target, status, p.output.summary())
+	if tail != "" {
+		return fmt.Errorf("weed mount exited before %s was mounted:\n%s", path, tail)
+	}
+	return fmt.Errorf("weed mount exited before %s was mounted", path)
+}
+
+// resolveWeedBinary returns the file that command names, as an absolute path:
+// a name without a slash is looked up in PATH, and symlinks are resolved.
+func resolveWeedBinary(command string) (string, os.FileInfo, error) {
+	path, err := exec.LookPath(command)
+	if err != nil {
+		return "", nil, err
+	}
+	if path, err = filepath.EvalSymlinks(path); err != nil {
+		return "", nil, err
+	}
+	if path, err = filepath.Abs(path); err != nil {
+		return "", nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", nil, err
+	}
+	return path, info, nil
+}
+
+func spawnWeedMount(command, binary string, args []string, target string, volumeID string, localSocket string, takingOver bool) (*weedMountProcess, error) {
+	var info os.FileInfo
+	var err error
+	if binary == "" {
+		binary, info, err = resolveWeedBinary(command)
+	} else {
+		info, err = os.Stat(binary)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("starting weed mount: %w", err)
+	}
+	cmd, output := newWeedCommand(binary, args, volumeID)
+	cmd.Args[0] = command
+	configureCmd(cmd)
+
+	glog.V(0).Infof("[%s] Starting weed mount: %s (%s) %s", volumeID, command, binary, strings.Join(args, " "))
+
+	process := &weedMountProcess{
+		cmd:        cmd,
+		target:     target,
+		output:     output,
+		exited:     make(chan struct{}),
+		done:       make(chan struct{}),
+		tail:       output[0].outTail,
+		binary:     binary,
+		binaryInfo: info,
+	}
+	if localSocket != "" {
+		process.handoverSocket = HandoverSocketPath(localSocket)
+	}
+	process.statfs, process.statfsWait = statfsFn, statfsTimeout
+	process.takingOver.Store(takingOver)
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("starting weed mount: %w", err)
+	}
+	if err := process.afterStart(); err != nil {
+		glog.Warningf("[%s] post-start process supervision setup failed: %v", volumeID, err)
+	}
+
+	go process.wait()
+	return process, nil
 }
 
 func (p *weedMountProcess) wait() {
 	err := p.cmd.Wait()
-	p.stdout.flush()
-	p.stderr.flush()
 	p.exitErr = err
+	for _, f := range p.output {
+		f.flush()
+	}
 	if err != nil {
 		glog.Errorf("weed mount exit (pid: %d, target: %s): %v", p.cmd.Process.Pid, p.target, err)
 	} else {
 		glog.Infof("weed mount exit (pid: %d, target: %s)", p.cmd.Process.Pid, p.target)
 	}
 
-	// Release per-OS supervision resources now that the process is gone.
 	p.releaseProcessResources()
-
-	// Signal exit immediately so Manager.Mount can detect a dead
-	// process without waiting for the post-exit unmount step.
 	close(p.exited)
 
-	// Brief delay to allow FUSE cleanup and pending I/O to complete before unmounting
 	time.Sleep(100 * time.Millisecond)
-	cleanupDeadMountPoint(p.target)
+	p.handedOver = p.servedByAnother(err)
+	switch {
+	case p.handedOver:
+		glog.Infof("weed mount (pid: %d) exited and another weed mount process serves %s now: not unmounting it", p.cmd.Process.Pid, p.target)
+	case p.takingOver.Load():
+		glog.Warningf("weed mount (pid: %d) exited while taking over %s; leaving the mount alone", p.cmd.Process.Pid, p.target)
+	default:
+		unmountAfterExit(p.target)
+	}
 
 	close(p.done)
 }
 
-// outputKeepLines is how many of the first and of the last output lines
-// processOutput keeps: the first carry a usage error or a fatal log line,
-// the last a panic or the final error.
-const outputKeepLines = 5
+func (p *weedMountProcess) stopWithGracefulSignal(sendSignal func()) error {
+	select {
+	case <-p.exited:
+	default:
+		sendSignal()
+	}
 
-// maxLineBytes splits an output line that never ends.
-const maxLineBytes = 64 * 1024
+	select {
+	case <-p.done:
+		return nil
+	case <-time.After(5 * time.Second):
+	}
 
-// processOutput logs a weed mount's output with its volume ID and keeps
-// its first and last lines.
-type processOutput struct {
-	volumeID string
+	select {
+	case <-p.exited:
+	default:
+		if err := p.cmd.Process.Kill(); err != nil {
+			glog.Warningf("killing weed mount failed: %v", err)
+		}
+	}
 
-	mu    sync.Mutex
-	head  []string
-	tail  []string
-	lines int
+	select {
+	case <-p.done:
+		return nil
+	case <-time.After(weedOutputWaitDelay + time.Second):
+		return errors.New("timed out waiting for weed mount to stop")
+	}
 }
 
-func (o *processOutput) add(stream, line string) {
-	glog.Infof("[%s] %s: %s", o.volumeID, stream, line)
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.lines++
-	if len(o.head) < outputKeepLines {
-		o.head = append(o.head, line)
+func (p *weedMountProcess) servedByAnother(exitErr error) bool {
+	if p.handoverSocket != "" && answersHandover(p.handoverSocket) {
+		return true
+	}
+	statfs, wait := p.statfs, p.statfsWait
+	if statfs == nil {
+		statfs, wait = statfsFn, statfsTimeout
+	}
+	return exitErr == nil && liveMount(p.target, statfs, wait)
+}
+
+func servesHandover(process *weedMountProcess) bool {
+	listener, err := handoverListenerPid(process.handoverSocket)
+	return err == nil && listener == process.cmd.Process.Pid
+}
+
+func answersHandover(socket string) bool {
+	conn, err := net.DialTimeout("unix", socket, time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+const (
+	logLineHead = 60 << 10
+	logLineTail = 4 << 10
+)
+
+type logForwarder struct {
+	volumeID string
+	stream   string
+	logf     func(format string, args ...interface{})
+
+	outTail *outputTail
+
+	mu      sync.Mutex
+	head    []byte
+	tail    []byte
+	dropped int
+}
+
+func newLogForwarder(volumeID, stream string) *logForwarder {
+	return &logForwarder{volumeID: volumeID, stream: stream, logf: glog.Infof}
+}
+
+func (f *logForwarder) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := len(p)
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			f.add(p)
+			break
+		}
+		f.add(p[:i])
+		f.emit()
+		p = p[i+1:]
+	}
+	return n, nil
+}
+
+func (f *logForwarder) add(b []byte) {
+	if room := logLineHead - len(f.head); room > 0 {
+		if len(b) <= room {
+			f.head = append(f.head, b...)
+			return
+		}
+		f.head = append(f.head, b[:room]...)
+		b = b[room:]
+	}
+	if len(b) >= logLineTail {
+		f.dropped += len(f.tail) + len(b) - logLineTail
+		f.tail = append(f.tail[:0], b[len(b)-logLineTail:]...)
 		return
 	}
-	o.tail = append(o.tail, line)
-	if len(o.tail) > outputKeepLines {
-		o.tail = o.tail[1:]
+	f.tail = append(f.tail, b...)
+	if extra := len(f.tail) - logLineTail; extra > 0 {
+		f.dropped += extra
+		f.tail = f.tail[:copy(f.tail, f.tail[extra:])]
 	}
 }
 
-func (o *processOutput) summary() string {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.lines == 0 {
-		return "no output"
+func (f *logForwarder) emit() {
+	head, tail := f.head, f.tail
+	if len(tail) > 0 {
+		tail = bytes.TrimSuffix(tail, []byte{'\r'})
+	} else {
+		head = bytes.TrimSuffix(head, []byte{'\r'})
 	}
-	head := strings.Join(o.head, "\n")
-	if len(o.tail) == 0 {
-		return head
+	if f.dropped > 0 {
+		f.logf("[%s] %s: %s ...[%d bytes not logged]... %s", f.volumeID, f.stream, head, f.dropped, tail)
+	} else {
+		f.logf("[%s] %s: %s%s", f.volumeID, f.stream, head, tail)
 	}
-	tail := strings.Join(o.tail, "\n")
-	if omitted := o.lines - len(o.head) - len(o.tail); omitted > 0 {
-		return fmt.Sprintf("%s\n... (%d lines omitted) ...\n%s", head, omitted, tail)
+	if f.outTail != nil {
+		f.outTail.add(fmt.Sprintf("%s%s", head, tail))
 	}
-	return head + "\n" + tail
+	f.head, f.tail, f.dropped = f.head[:0], f.tail[:0], 0
 }
 
-// lineWriter splits one output stream into lines for processOutput.
-type lineWriter struct {
-	output *processOutput
-	stream string
-
-	mu  sync.Mutex
-	buf []byte
-}
-
-func (w *lineWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.buf = append(w.buf, p...)
-	for {
-		i := bytes.IndexByte(w.buf, '\n')
-		if i < 0 {
-			if len(w.buf) >= maxLineBytes {
-				w.output.add(w.stream, string(w.buf))
-				w.buf = w.buf[:0]
-			}
-			return len(p), nil
-		}
-		w.output.add(w.stream, strings.TrimSuffix(string(w.buf[:i]), "\r"))
-		w.buf = w.buf[i+1:]
+func (f *logForwarder) flush() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.head) > 0 || len(f.tail) > 0 || f.dropped > 0 {
+		f.emit()
 	}
 }
 
-// flush emits a final line that did not end in a newline.
-func (w *lineWriter) flush() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if len(w.buf) > 0 {
-		w.output.add(w.stream, strings.TrimSuffix(string(w.buf), "\r"))
-		w.buf = nil
+const outputTailLines = 10
+
+type outputTail struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (t *outputTail) add(line string) {
+	const maxLine = 2 << 10
+	if len(line) > maxLine {
+		line = line[:maxLine/2] + " ... " + line[len(line)-maxLine/2:]
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lines = append(t.lines, line)
+	if len(t.lines) > outputTailLines {
+		t.lines = t.lines[len(t.lines)-outputTailLines:]
+	}
+}
+
+func (t *outputTail) String() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.Join(t.lines, "\n")
 }

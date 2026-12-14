@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -16,11 +17,20 @@ var kubeMounter = mount.New("")
 
 var lazyUnmount = LazyUnmount
 
+// statfsFn checks that the FUSE connection behind a path still answers.
+var statfsFn = func(path string) error {
+	var st syscall.Statfs_t
+	return syscall.Statfs(path, &st)
+}
+
+func isLikelyNotMountPoint(path string) (bool, error) {
+	return kubeMounter.IsLikelyNotMountPoint(path)
+}
+
 // ensureTargetClean makes sure targetPath is ready for a fresh weed
 // mount: any existing or corrupted mount is unmounted, and the path is
 // (re-)created as a plain directory for FUSE to mount over.
 func ensureTargetClean(targetPath string) error {
-	// Use IsLikelyNotMountPoint instead of deprecated IsMountPoint
 	notMnt, err := kubeMounter.IsLikelyNotMountPoint(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -43,14 +53,40 @@ func ensureTargetClean(targetPath string) error {
 		}
 	}
 
-	// Ensure the path exists and is a directory.
 	return os.MkdirAll(targetPath, 0755)
 }
 
-// cleanupDeadMountPoint cleans up the mount point left behind by a weed
-// mount process that has exited. Publish binds keep a dead FUSE mount
-// busy, so a failed umount falls back to a lazy detach.
-func cleanupDeadMountPoint(target string) {
+// liveMount reports whether target is a mount whose FUSE connection answers.
+// A statfs that does not answer in time counts as live: the mount may be
+// busy, and the node plugin's health checks deal with one that is dead.
+func liveMount(target string, statfs func(string) error, wait time.Duration) bool {
+	notMnt, err := kubeMounter.IsLikelyNotMountPoint(target)
+	if err != nil || notMnt {
+		return false
+	}
+	result := make(chan error, 1)
+	go func() { result <- statfs(target) }()
+	select {
+	case err := <-result:
+		return err == nil
+	case <-time.After(wait):
+		return true
+	}
+}
+
+// unmountAfterExit unmounts the target of a weed mount that has exited. A
+// weed mount that stops normally unmounts its target itself; umount of a path
+// that is no longer a mount point only fails with EINVAL, so such a target is
+// left alone. A target that is still mounted, or whose FUSE connection died
+// with the process, is unmounted, lazily if a regular unmount fails.
+func unmountAfterExit(target string) {
+	notMnt, err := kubeMounter.IsLikelyNotMountPoint(target)
+	if err == nil && notMnt {
+		return
+	}
+	if err != nil && os.IsNotExist(err) {
+		return
+	}
 	if err := kubeMounter.Unmount(target); err != nil {
 		glog.Warningf("umount %s after weed mount exit failed: %v; trying lazy unmount", target, err)
 		if lazyErr := lazyUnmount(target); lazyErr != nil {
@@ -59,9 +95,9 @@ func cleanupDeadMountPoint(target string) {
 	}
 }
 
-// waitForMount polls until path is a mount point, the process closes
-// exited (errProcessExited) or the timeout elapses.
-func waitForMount(path string, timeout time.Duration, exited <-chan struct{}) error {
+// waitForMount waits until path is a mount point. It gives up when the
+// weed mount process exits first, as nothing would mount path then.
+func waitForMount(path string, timeout time.Duration, process *weedMountProcess) error {
 	var elapsed time.Duration
 	interval := 10 * time.Millisecond
 
@@ -75,8 +111,8 @@ func waitForMount(path string, timeout time.Duration, exited <-chan struct{}) er
 		}
 
 		select {
-		case <-exited:
-			return errProcessExited
+		case <-process.exited:
+			return formatEarlyExitError(path, process)
 		case <-time.After(interval):
 		}
 		elapsed += interval

@@ -12,6 +12,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
 
+var statfsFn = func(path string) error {
+	_, err := os.Stat(path)
+	return err
+}
+
 // isReparsePoint reports whether path exists and is a reparse point.
 // WinFsp directory mount points and symlinks are both reparse points.
 func isReparsePoint(path string) bool {
@@ -23,6 +28,13 @@ func isReparsePoint(path string) bool {
 		return attrs.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0
 	}
 	return fi.Mode()&os.ModeSymlink != 0
+}
+
+func isLikelyNotMountPoint(path string) (bool, error) {
+	if _, err := os.Lstat(path); err != nil {
+		return true, err
+	}
+	return !isReparsePoint(path), nil
 }
 
 // ensureTargetClean makes sure targetPath is ready for a fresh weed
@@ -44,21 +56,34 @@ func ensureTargetClean(targetPath string) error {
 	return nil
 }
 
-// cleanupDeadMountPoint cleans up the mount point left behind by a weed
+func liveMount(target string, statfs func(string) error, wait time.Duration) bool {
+	if !isReparsePoint(target) {
+		return false
+	}
+	result := make(chan error, 1)
+	go func() { result <- statfs(target) }()
+	select {
+	case err := <-result:
+		return err == nil
+	case <-time.After(wait):
+		return true
+	}
+}
+
+// unmountAfterExit cleans up the mount point left behind by a weed
 // mount process that has exited. After a clean unmount WinFsp removes
 // the reparse point itself; after a crash a dangling reparse point may
 // remain, which os.Remove deletes without recursing.
-func cleanupDeadMountPoint(target string) {
+func unmountAfterExit(target string) {
 	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
 		glog.Warningf("failed to remove dead mount point %s: %v", target, err)
 	}
 }
 
 // waitForMount polls until the target becomes a reparse point, i.e. the
-// WinFsp mount has been created by weed.exe, the process closes exited
-// (errProcessExited), or the timeout elapses. The path not existing yet or
-// still being a plain directory both mean "keep polling".
-func waitForMount(path string, timeout time.Duration, exited <-chan struct{}) error {
+// WinFsp mount has been created by weed.exe, the process closes exited,
+// or the timeout elapses.
+func waitForMount(path string, timeout time.Duration, process *weedMountProcess) error {
 	var elapsed time.Duration
 	interval := 10 * time.Millisecond
 
@@ -68,8 +93,8 @@ func waitForMount(path string, timeout time.Duration, exited <-chan struct{}) er
 		}
 
 		select {
-		case <-exited:
-			return errProcessExited
+		case <-process.exited:
+			return formatEarlyExitError(path, process)
 		case <-time.After(interval):
 		}
 		elapsed += interval

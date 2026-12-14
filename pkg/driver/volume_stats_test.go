@@ -356,13 +356,17 @@ func assertStatfsUsage(t *testing.T, resp *csi.NodeGetVolumeStatsResponse, path 
 		t.Fatal("expected BYTES usage entry")
 	}
 	inodeUsage := findUsage(resp, csi.VolumeUsage_INODES)
-	if inodeUsage == nil {
-		t.Fatal("expected INODES usage entry")
-	}
 
 	var sfs syscall.Statfs_t
 	if err := syscall.Statfs(path, &sfs); err != nil {
 		t.Fatalf("statfs %s failed: %v", path, err)
+	}
+	if sfs.Files > 0 && int64(sfs.Files) != math.MaxInt64 {
+		if inodeUsage == nil {
+			t.Fatal("expected INODES usage entry")
+		}
+	} else if inodeUsage != nil {
+		t.Fatalf("expected INODES usage to be omitted when f_files=%d, got %v", sfs.Files, inodeUsage)
 	}
 	if got, want := bytesUsage.Total, int64(sfs.Blocks)*int64(sfs.Bsize); got != want {
 		t.Errorf("bytes total = %d, want %d", got, want)
@@ -378,11 +382,13 @@ func assertStatfsUsage(t *testing.T, resp *csi.NodeGetVolumeStatsResponse, path 
 	if got, want := bytesUsage.Available, int64(sfs.Bavail)*int64(sfs.Bsize); math.Abs(float64(got-want)) > drift {
 		t.Errorf("bytes available = %d, want %d (within %d)", got, want, drift)
 	}
-	if got, want := inodeUsage.Total, int64(sfs.Files); got != want {
-		t.Errorf("inodes total = %d, want %d", got, want)
-	}
-	if inodeUsage.Used < 0 {
-		t.Errorf("inodes used = %d, want >= 0", inodeUsage.Used)
+	if inodeUsage != nil {
+		if got, want := inodeUsage.Total, int64(sfs.Files); got != want {
+			t.Errorf("inodes total = %d, want %d", got, want)
+		}
+		if inodeUsage.Used < 0 {
+			t.Errorf("inodes used = %d, want >= 0", inodeUsage.Used)
+		}
 	}
 }
 

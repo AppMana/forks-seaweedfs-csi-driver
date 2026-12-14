@@ -2,6 +2,7 @@ package driver
 
 import (
 	"fmt"
+	"os"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -283,6 +284,9 @@ func (ns *NodeServer) performVolumeHealthCheck(volumeID string) {
 		vol.setAbnormal(msg)
 		glog.Warningf("health monitor: detected unhealthy staging mount for volume %s at %s (%d consecutive failures)", volumeID, vol.StagedPath, defaultUnhealthyThreshold)
 		ns.recoverVolume(volumeID)
+		if vol.hasPodMounts() {
+			ns.retryPublishPaths(volumeID)
+		}
 		return
 	}
 	vol.healthFailCount.Store(0)
@@ -294,9 +298,33 @@ func (ns *NodeServer) performVolumeHealthCheck(volumeID string) {
 	if ns.hasUnhealthyPublishPath(vol) {
 		glog.Warningf("health monitor: detected unhealthy publish mount for volume %s", volumeID)
 		ns.retryPublishPaths(volumeID)
+	} else if vol.mountStateStale.Load() {
+		// Nothing is left to repair, but the last save of the mount state
+		// failed.
+		ns.saveStaleMountState(volumeID)
 	}
-
 	ns.repairContainerMounts(volumeID)
+}
+
+// saveStaleMountState saves the mount state of a volume whose last save
+// failed, so that a restart does not restore what the volume no longer
+// tracks, such as the dead device of a repair that has finished since.
+func (ns *NodeServer) saveStaleMountState(volumeID string) {
+	volumeMutex := ns.getVolumeMutex(volumeID)
+	volumeMutex.Lock()
+	defer volumeMutex.Unlock()
+
+	val, ok := ns.volumes.Load(volumeID)
+	if !ok {
+		return
+	}
+	vol := val.(*Volume)
+	if !vol.mountStateStale.Load() {
+		return
+	}
+	if err := ns.saveMountState(vol); err != nil {
+		glog.Warningf("mount state: could not record volume %s: %v", volumeID, err)
+	}
 }
 
 // repairContainerMounts puts every running container the volume is
@@ -397,7 +425,8 @@ func (ns *NodeServer) tearDownStalePublishBind(path, volumeID string) bool {
 // retryPublishPaths re-binds publish paths whose bind mount has gone
 // missing while the underlying staging FUSE mount is still alive. This
 // is the second-chance path for publish failures that happened during a
-// previous recoverVolume sweep.
+// previous recoverVolume sweep. A pod's own mount whose daemon has died
+// is published again as well.
 func (ns *NodeServer) retryPublishPaths(volumeID string) {
 	volumeMutex := ns.getVolumeMutex(volumeID)
 	volumeMutex.Lock()
@@ -410,37 +439,124 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 	vol := val.(*Volume)
 
 	// If staging has definitively died since the sweep, let the next
-	// tick's full-recovery path handle it instead of fighting the race
-	// here. A slow (busy) staging mount is left alone.
-	if ns.checkHealth(vol.StagedPath) == healthDead {
+	// tick's full-recovery path handle the binds instead of fighting the
+	// race here. A slow (busy) staging mount is left alone. A pod's own
+	// mount does not depend on staging.
+	stagingResult := ns.checkHealth(vol.StagedPath)
+	stagingHealthy := stagingResult == healthOK
+	if stagingResult == healthDead && !vol.hasPodMounts() {
 		glog.Infof("health monitor: staging for volume %s became unhealthy before publish retry; deferring to full recovery", volumeID)
 		return
 	}
 
+	republished := false
 	vol.publishPaths.Range(func(k, v interface{}) bool {
 		path := k.(string)
 		readOnly := v.(bool)
+		pm, own := vol.podMounts.Load(path)
 		// Only re-bind a definitively dead publish path. Leave healthy
 		// and merely-slow (busy) paths untouched.
-		if ns.checkHealth(path) != healthDead {
+		if (!stagingHealthy && !own) || ns.checkHealth(path) != healthDead {
 			return true
 		}
 		glog.Warningf("health monitor: re-binding publish path %s for volume %s", path, volumeID)
-		// Volume.Publish short-circuits on any pre-existing mount; if we
-		// cannot tear the stale bind down, calling it would falsely
-		// claim success against the dead FUSE. Defer to the next sweep.
-		if !ns.tearDownStalePublishBind(path, volumeID) {
+		if own {
+			// Only this pod uses the mount, and a failed probe is no
+			// proof that its daemon is gone.
+			if notMnt, err := isLikelyNotMountPointFn(path); err == nil && !notMnt && !isDeadMount(path, 0) {
+				glog.Errorf("health monitor: refusing to stop the mount of volume %s at %s — its daemon still answers", volumeID, path)
+				return true
+			} else if err != nil && !os.IsNotExist(err) && !isCorruptedMount(err) {
+				glog.Errorf("health monitor: refusing to stop the mount of volume %s at %s — the probe proves no dead daemon: %v", volumeID, path, err)
+				return true
+			}
+		}
+		// The pod's containers keep the mount they were given, and only its
+		// device tells it apart there from the mounts of other volumes,
+		// which may be dead as well. It is recorded before the path is
+		// cleaned up and kept until the containers get the new mount.
+		oldDevice := ns.containerDevice(vol, path, pm)
+		if recordedDevice, ok := vol.deadMountDevices.Load(path); oldDevice != "" && (!ok || recordedDevice != oldDevice) {
+			vol.deadMountDevices.Store(path, oldDevice)
+			vol.mountStateStale.Store(true)
+		}
+		if own {
+			if err := ns.unmountForPod(volumeID, path, pm.(*podMount)); err != nil {
+				glog.Errorf("health monitor: failed to stop the dead mount at publish path %s: %v", path, err)
+				return true
+			}
+			if stagingHealthy {
+				vol.podMounts.Delete(path)
+			}
+			republished = true
+		} else if !ns.tearDownStalePublishBind(path, volumeID) {
+			// Volume.Publish short-circuits on any pre-existing mount; if we
+			// cannot tear the stale bind down, calling it would falsely
+			// claim success against the dead FUSE. Defer to the next sweep.
 			return true
 		}
-		if err := vol.Publish(vol.StagedPath, path, readOnly); err != nil {
+		source := path
+		var err error
+		if stagingHealthy {
+			source, err = ns.publish(vol, vol.StagedPath, path, readOnly)
+		} else {
+			err = ns.mountForPod(vol, path, readOnly)
+		}
+		if err != nil {
 			glog.Errorf("health monitor: failed to re-bind publish path %s for volume %s: %v", path, volumeID, err)
 			return true
 		}
 		glog.Infof("health monitor: successfully re-bound publish path %s for volume %s", path, volumeID)
+		republished = true
 
-		repairStaleContainerMounts(path, vol.StagedPath)
+		replaceDeadContainerMounts(path, source, oldDevice, readOnly)
+		vol.deadMountDevices.Delete(path)
+		if stagingHealthy {
+			repairStaleContainerMounts(path, vol.StagedPath)
+		}
 		return true
 	})
+	// A path can have changed between a bind and a mount of its own.
+	if republished || vol.mountStateStale.Load() {
+		if err := ns.saveMountState(vol); err != nil {
+			glog.Warningf("mount state: could not record the publish paths of volume %s: %v", volumeID, err)
+		}
+	}
+}
+
+// remountInContainersFn replaces the dead mount of a device in the
+// containers of a pod and returns how many it could not replace.
+// Overridable in tests.
+var remountInContainersFn = remountInContainers
+
+// containerDevice returns the device of the mount that the containers of
+// the pod at path were given: the dead mount recorded for a repair of the
+// path that has not finished, else the mount at path if there still is
+// one, else the pod's own mount as it was made. It returns "" if none of
+// them is known.
+func (ns *NodeServer) containerDevice(vol *Volume, path string, pm any) string {
+	if device, ok := vol.deadMountDevices.Load(path); ok {
+		return device.(string)
+	}
+	if device := ns.fuseMountDevice(path); device != "" {
+		return device
+	}
+	if pm != nil {
+		return pm.(*podMount).device
+	}
+	return ""
+}
+
+// replaceDeadContainerMounts gives the containers of the pod at path, which
+// may still show the dead mount of oldDevice, the mount at source instead.
+func replaceDeadContainerMounts(path, source, oldDevice string, readOnly bool) {
+	if oldDevice == "" {
+		glog.Warningf("health monitor: the device of the mount that the containers at %s were given is not known; if it is dead, they keep it until their pod restarts", path)
+		return
+	}
+	if unreplaced := remountInContainersFn(path, source, oldDevice, readOnly); unreplaced > 0 {
+		glog.Warningf("health monitor: %d container mount(s) of the pod at %s could not be replaced; the pod must be restarted", unreplaced, path)
+	}
 }
 
 func (ns *NodeServer) recoverVolume(volumeID string) {
@@ -494,13 +610,25 @@ func (ns *NodeServer) recoverVolumeAs(volumeID string, hung bool) {
 		return
 	}
 
-	stagingPath := vol.StagedPath
+	ns.replaceDeadStagingWithRecheck(volumeID, vol, hung, hungAfter, recheck)
+}
 
-	// Capture the old FUSE mount's device identifier before cleanup.
-	// After recovery the staging path will have a new device, so this
-	// is the only chance to learn which device the containers' stale
-	// bind mounts still reference.
-	oldDevice, _ := getMountDevice(stagingPath)
+func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
+	recheck := func(path string) (healthResult, bool) {
+		r := ns.checkHealth(path)
+		return r, r == healthDead
+	}
+	return ns.replaceDeadStagingWithRecheck(volumeID, vol, false, 0, recheck)
+}
+
+// replaceDeadStagingWithRecheck replaces the unhealthy staging mount of vol with a fresh
+// one and binds the volume's publish paths to it again. The caller holds the
+// volume's mutex, has found the staging mount unhealthy, and vol has its
+// volume context. It reports whether the volume has a fresh staging mount
+// now, even if some publish paths are left for retryPublishPaths; when it
+// does not, vol is left as it was for a later attempt.
+func (ns *NodeServer) replaceDeadStagingWithRecheck(volumeID string, vol *Volume, hung bool, hungAfter time.Duration, recheck func(string) (healthResult, bool)) bool {
+	stagingPath := vol.StagedPath
 
 	// Collect publish paths before recovery
 	type publishInfo struct {
@@ -509,21 +637,41 @@ func (ns *NodeServer) recoverVolumeAs(volumeID string, hung bool) {
 	}
 	var publishes []publishInfo
 	vol.publishPaths.Range(func(k, v interface{}) bool {
-		publishes = append(publishes, publishInfo{k.(string), v.(bool)})
+		// A pod's own mount does not depend on the staging mount.
+		if _, own := vol.podMounts.Load(k); !own {
+			publishes = append(publishes, publishInfo{k.(string), v.(bool)})
+		}
 		return true
 	})
 
-	// If staging is already unmounted, derive the device from any
-	// publish bind — they target the same FUSE. Device-keyed remount
-	// avoids replacing a different volume's mount when a pod has
-	// multiple CSI volumes.
-	if oldDevice == "" {
-		for _, p := range publishes {
-			if d, err := getMountDevice(p.path); err == nil && d != "" {
-				oldDevice = d
-				break
-			}
+	// Capture the old FUSE mount's device identifier before cleanup.
+	// After recovery the staging path will have a new device, so this
+	// is the only chance to learn which device the containers' stale
+	// bind mounts still reference. If staging is already unmounted,
+	// derive the device from any publish bind — they target the same
+	// FUSE, except one that an earlier recovery could not bind again.
+	// Device-keyed remount avoids replacing a different volume's mount
+	// when a pod has multiple CSI volumes.
+	mounts, err := ns.listFuseMounts()
+	if err != nil {
+		glog.Warningf("health monitor: cannot list the mounts to find the device of the dead mount of volume %s: %v", volumeID, err)
+	}
+	oldDevice := mounts[stagingPath]
+	for _, p := range publishes {
+		if oldDevice != "" {
+			break
 		}
+		if _, pending := vol.deadMountDevices.Load(p.path); !pending {
+			oldDevice = mounts[p.path]
+		}
+	}
+	// The containers of a path that an earlier recovery could not bind
+	// again still show the mount that was dead then.
+	containerDevice := func(path string) string {
+		if device, ok := vol.deadMountDevices.Load(path); ok {
+			return device.(string)
+		}
+		return oldDevice
 	}
 
 	glog.Infof("health monitor: recovering volume %s (%d publish paths)", volumeID, len(publishes))
@@ -535,18 +683,24 @@ func (ns *NodeServer) recoverVolumeAs(volumeID string, hung bool) {
 	// Step 1: Manager-level unmount. cleanupStagingFn only does a host
 	// unmount + RemoveAll, leaving the manager thinking the volume is
 	// still mounted, so the follow-up Mount would no-op onto a dead path.
+	if vol.adopted {
+		if notMnt, err := isLikelyNotMountPointFn(stagingPath); err == nil && !notMnt && !isDeadMount(stagingPath, hungAfter) {
+			glog.Errorf("health monitor: refusing to stop the adopted mount of volume %s at %s — its daemon still answers; aborting recovery", volumeID, stagingPath)
+			return false
+		}
+	}
 	// A hung mount's weed process is still alive, so a volume rebuilt
 	// without an unmounter asks the mount service to stop it by volume ID.
 	unmounter := vol.unmounter
 	if unmounter == nil && hung {
 		if ns.volumeUnmounterFn == nil {
 			glog.Errorf("health monitor: no mount service client to stop the hung mount of volume %s, aborting recovery", volumeID)
-			return
+			return false
 		}
 		u, err := ns.volumeUnmounterFn(volumeID)
 		if err != nil {
 			glog.Errorf("health monitor: cannot reach the mount service to stop the hung mount of volume %s, aborting recovery: %v", volumeID, err)
-			return
+			return false
 		}
 		unmounter = u
 	}
@@ -556,7 +710,7 @@ func (ns *NodeServer) recoverVolumeAs(volumeID string, hung bool) {
 			// manager still considers mounted risks deleting user data
 			// through a live FUSE.
 			glog.Errorf("health monitor: unmount via mount manager failed for volume %s, aborting recovery: %v", volumeID, err)
-			return
+			return false
 		}
 		// The mount was detached; an in-flight probe's result describes
 		// the old mount and must not be reused for its replacement.
@@ -570,7 +724,7 @@ func (ns *NodeServer) recoverVolumeAs(volumeID string, hung bool) {
 	// in either case. Never detach a mount that became healthy or merely slow.
 	if r, confirmed := recheck(stagingPath); !confirmed {
 		glog.Infof("health monitor: staging mount for volume %s no longer confirmed dead after manager unmount (state=%s), aborting recovery", volumeID, r)
-		return
+		return false
 	}
 
 	// A dead FUSE still looks mounted: the kernel keeps the entry and
@@ -581,36 +735,45 @@ func (ns *NodeServer) recoverVolumeAs(volumeID string, hung bool) {
 	if notMnt, err := isLikelyNotMountPointFn(stagingPath); err == nil && !notMnt {
 		if !isDeadMount(stagingPath, hungAfter) {
 			glog.Errorf("health monitor: refusing to clean up staging path %s for volume %s — still a mount point; aborting recovery to avoid data deletion", stagingPath, volumeID)
-			return
+			return false
 		}
 		glog.Warningf("health monitor: staging mount for volume %s at %s is dead; detaching it before cleanup", volumeID, stagingPath)
+		if ns.detachStagingFn == nil {
+			if err := lazyUnmount(stagingPath); err != nil {
+				glog.Errorf("health monitor: detaching dead staging mount %s for volume %s failed: %v; aborting recovery", stagingPath, volumeID, err)
+				return false
+			}
+			resetStatfsProbe(stagingPath)
+		}
 	}
-	if err := ns.detachStagingFn(stagingPath); err != nil {
-		glog.Errorf("health monitor: detach dead staging mount failed for volume %s, aborting recovery: %v", volumeID, err)
-		return
-	}
-	resetStatfsProbe(stagingPath)
+	if ns.detachStagingFn != nil {
+		if err := ns.detachStagingFn(stagingPath); err != nil {
+			glog.Errorf("health monitor: detach dead staging mount failed for volume %s, aborting recovery: %v", volumeID, err)
+			return false
+		}
+		resetStatfsProbe(stagingPath)
 
-	// Refuse to enter cleanupStagingFn while the path is still a mount
-	// point — deleting through a live FUSE would delete remote data via
-	// gRPC. The FUSE can still be alive here when vol.unmounter was nil
-	// (rebuilt volume) or when wait()'s kubeMounter.Unmount silently failed.
-	if mounted, err := isPathMounted(stagingPath); err == nil && mounted {
-		glog.Errorf("health monitor: refusing to clean up staging path %s for volume %s — still a mount point; aborting recovery to avoid data deletion", stagingPath, volumeID)
-		return
+		// Refuse to enter cleanupStagingFn while the path is still a mount
+		// point — deleting through a live FUSE would delete remote data via
+		// gRPC. The FUSE can still be alive here when vol.unmounter was nil
+		// (rebuilt volume) or when wait()'s kubeMounter.Unmount silently failed.
+		if mounted, err := isPathMounted(stagingPath); err == nil && mounted {
+			glog.Errorf("health monitor: refusing to clean up staging path %s for volume %s — still a mount point; aborting recovery to avoid data deletion", stagingPath, volumeID)
+			return false
+		}
 	}
 
 	// Step 2: Clean up stale staging path
 	if err := ns.cleanupStagingFn(stagingPath); err != nil {
 		glog.Errorf("health monitor: failed to cleanup stale staging for volume %s: %v", volumeID, err)
-		return
+		return false
 	}
 
 	// Step 3: Re-stage with a fresh FUSE mount.
 	newVol, err := ns.stageNewVolume(volumeID, stagingPath, vol.volContext, vol.readOnly)
 	if err != nil {
 		glog.Errorf("health monitor: failed to re-stage volume %s: %v", volumeID, err)
-		return
+		return false
 	}
 
 	// Step 4: Tear down stale publish binds. Volume.Publish short-circuits
@@ -643,27 +806,53 @@ func (ns *NodeServer) recoverVolumeAs(volumeID string, hung bool) {
 	}
 
 	// Step 6: Replace the volume in the map
+	newVol.takePodMounts(vol)
+	// retryPublishPaths binds the failed paths later, and then needs the
+	// device that their containers still show.
+	for _, p := range failed {
+		if device := containerDevice(p.path); device != "" {
+			newVol.deadMountDevices.Store(p.path, device)
+		}
+	}
 	ns.volumes.Store(volumeID, newVol)
+	// The new mount belongs to the current mount service. Record that, so
+	// a restart does not look for it at the service of the old mount.
+	if err := ns.saveMountState(newVol); err != nil {
+		glog.Warningf("mount state: could not record the recovered mount of volume %s: %v", volumeID, err)
+	}
 
 	// Step 7: Replace stale FUSE mounts inside pod containers (rprivate
-	// propagation blocks host-side changes from reaching them). The
-	// device-keyed pass replaces the mount this recovery detached even if
-	// it no longer answers at all; the level-triggered pass replaces any
-	// older dead mount of the volume a container still holds, which the
-	// device of the detached mount does not identify. Paths whose publish
-	// failed are repaired by later sweeps once retryPublishPaths re-binds
-	// them.
+	// propagation blocks host-side changes from reaching them).
+	// Device-keyed so we never touch another volume's mount in the
+	// same pod, followed by the level-triggered pass for any older dead
+	// mount of the same filer path.
+	unknownDevice := false
+	unreplaced := 0
 	for _, p := range recovered {
-		if oldDevice != "" {
-			remountInContainers(p.path, stagingPath, oldDevice, p.readOnly)
+		device := containerDevice(p.path)
+		if device == "" {
+			unknownDevice = true
+		} else {
+			unreplaced += remountInContainersFn(p.path, stagingPath, device, p.readOnly)
 		}
 		repairStaleContainerMounts(p.path, stagingPath)
+	}
+	if unknownDevice {
+		glog.Errorf("health monitor: container-side remount for volume %s could not run — no device captured for the old FUSE mount; affected pods will need to be restarted manually because hasUnhealthyPublishPath only sees the (now healthy) host bind", volumeID)
+	}
+	// Nothing retries these either: the host binds are healthy again.
+	if unreplaced > 0 {
+		glog.Warningf("health monitor: volume %s recovered on the node, but %d container mount(s) could not be replaced; their pods must be restarted", volumeID, unreplaced)
 	}
 
 	if len(failed) > 0 {
 		glog.Warningf("health monitor: volume %s recovered with %d publish path failure(s); retryPublishPaths will retry on the next sweep", volumeID, len(failed))
-		return
+		return true
+	}
+	if unknownDevice || unreplaced > 0 {
+		return true
 	}
 
 	glog.Infof("health monitor: volume %s successfully recovered", volumeID)
+	return true
 }

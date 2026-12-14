@@ -33,8 +33,8 @@ func TestMountBuildPinsAgree(t *testing.T) {
 	}
 	workflow := read(".github/workflows/build-images.yml")
 	pins := map[string]string{
-		"SEAWEEDFS_COMMIT":         "5262474617fe0f0814f0ec87ae85af019b668337",
-		"SEAWEEDFS_WINDOWS_COMMIT": "5262474617fe0f0814f0ec87ae85af019b668337",
+		"SEAWEEDFS_COMMIT":         "f3355a5cda1af992f3bca57772fdae64b2f03b33",
+		"SEAWEEDFS_WINDOWS_COMMIT": "f3355a5cda1af992f3bca57772fdae64b2f03b33",
 	}
 	for key, want := range pins {
 		match := regexp.MustCompile(`(?m)^  ` + key + `: ([0-9a-f]{40})$`).FindStringSubmatch(workflow)
@@ -51,16 +51,16 @@ func TestMountBuildPinsAgree(t *testing.T) {
 			pin := pins["SEAWEEDFS_COMMIT"]
 			// The builder must satisfy the go directive of the weed source it
 			// builds; the golang images run with GOTOOLCHAIN=local.
-			builder := "golang:1.26.6-alpine"
+			builder := "golang:1.27-alpine"
 			if file == "Dockerfile.Windows" {
 				pin = pins["SEAWEEDFS_WINDOWS_COMMIT"]
-				builder = "golang:1.26.6 "
+				builder = "golang:1.27 "
 			}
 			for _, required := range []string{
 				builder,
 				"ARG SEAWEEDFS_COMMIT=" + pin,
 				"ARG SEAWEEDFS_REPO=https://github.com/AppMana/forks-seaweedfs",
-				"ARG GO_FUSE_COMMIT=ee4fb2f73956e336d851e77993fcb3702e38e62c",
+				"ARG GO_FUSE_COMMIT=7114a9ea6aeb9e6360aa05333f531be36bf36248",
 				"git checkout ${GO_FUSE_COMMIT}",
 				"-tags 5BytesOffset",
 			} {

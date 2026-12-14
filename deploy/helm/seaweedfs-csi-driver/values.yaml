@@ -9,6 +9,9 @@ storageClassParameters: {}
 isDefaultStorageClass: false
 tlsSecret: ""
 
+nameOverride: ""
+namespaceOverride: ""
+
 # TLS for the VAC store — the driver persists VolumeAttributesClass
 # parameters on the filer via its HTTP API, independent from [grpc] ca in
 # security.toml which configures gRPC trust only. On a filer with security
@@ -23,12 +26,12 @@ vacStore:
   # Existing Secret mounted read-only at /var/run/secrets/vac-ca so caFile
   # can reference it, e.g. /var/run/secrets/vac-ca/ca.crt
   caSecret: ""
-#logVerbosity: 4
-#cacheCapacityMB: 0
-#cacheMetaTtlSec: 60
+# logVerbosity: 4
+# cacheCapacityMB: 0
+# cacheMetaTtlSec: 60
 
-#concurrentWriters: 128
-#concurrentReaders: 128
+# concurrentWriters: 128
+# concurrentReaders: 128
 
 # Extra flags appended to every weed mount command. Arguments managed by the
 # CSI driver, such as -dir and -filer, cannot be overridden here.
@@ -71,11 +74,13 @@ security:
 
 imagePullPolicy: "IfNotPresent"
 
-#imagePullSecrets:
-#- name: mycredentials
+# imagePullSecrets:
+# - name: mycredentials
 
 csiProvisioner:
   image: registry.k8s.io/sig-storage/csi-provisioner:v3.5.0
+  # CSI create/delete/capacity request timeout (e.g. "10m"). Empty uses the provisioner's default.
+  timeout: ""
   resources: {}
   livenessProbe:
     failureThreshold:
@@ -212,6 +217,24 @@ node:
   mountEndpoint: ""    # defaults to mountService.endpoint
   mountSocketDir: ""   # defaults to mountService.socketDir
   mountHostPath: ""    # defaults to mountService.hostPath
+  # Orphan globalmount sweep: when set to the host path of the kubelet
+  # plugins directory (already host-mounted by this daemonset, see
+  # node.volumes.plugins_dir), the node plugin periodically removes
+  # globalmount directories left behind by a mount service restart, which
+  # otherwise wedge the kubelet with "mkdir .../globalmount: file exists".
+  # Empty disables the sweep. Example: /var/lib/kubelet/plugins
+  kubeletPluginsDir: ""
+  # Set to /csi/mount-state to retain mount tracking across node plugin restarts.
+  # /csi is the host-backed directory for this driver. Needs a csi image that
+  # knows --mountStateDir; v1.4.40 and older exit on the unknown flag.
+  mountStateDir: ""
+  # Endpoint of the mount service that the node plugin used before, while a
+  # new mount service runs next to the old one. A staging mount for which the
+  # mount state names no mount service, and that the new service does not
+  # hold, is taken to be the old service's: the node plugin stops it through
+  # that service and replaces it once no pod uses it. Needs a csi image that
+  # knows --previousMountEndpoint.
+  previousMountEndpoint: ""
   # When seaweedfs-csi-driver-node pod on node is recreated, all pods on same node using seaweed-csi PV will stop working.
   # For safe update set updateStrategy.type: OnDelete and manually move pods who use seaweed-csi PV, then delete  seaweedfs-csi-driver-node damonset pod
   updateStrategy:

@@ -67,10 +67,15 @@ func (ns *NodeServer) recoverStagedVolumesFromDisk(scanDir string) {
 			continue
 		}
 		stagingPath := filepath.Join(volDir, "globalmount")
-		vol := ns.rebuildVolumeFromStaging(vd.VolumeHandle, stagingPath)
+		vol, err := ns.rebuildVolumeFromStaging(vd.VolumeHandle, stagingPath, "")
+		if err != nil {
+			glog.Warningf("staging recovery: skipping %s: %v", volDir, err)
+			continue
+		}
 		// recoverVolume refuses nil contexts; an empty context lets the
 		// health monitor re-stage with handle-derived defaults.
 		vol.volContext = map[string]string{}
+		vol.diskRecovered = true
 		ns.recoverPublishPathsFromDisk(scanDir, vd.VolumeHandle, vol)
 		ns.volumes.Store(vd.VolumeHandle, vol)
 		if ns.checkHealth(stagingPath) == healthOK {
