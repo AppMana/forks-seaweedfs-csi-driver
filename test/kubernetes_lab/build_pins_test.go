@@ -33,8 +33,8 @@ func TestMountBuildPinsAgree(t *testing.T) {
 	}
 	workflow := read(".github/workflows/build-images.yml")
 	pins := map[string]string{
-		"SEAWEEDFS_COMMIT":         "d6111198b897723cc4fa311a1e1de7aa1fb7e91b",
-		"SEAWEEDFS_WINDOWS_COMMIT": "d6111198b897723cc4fa311a1e1de7aa1fb7e91b",
+		"SEAWEEDFS_COMMIT":         "51eb5ea94141e62187b0b41c22d01ae57dab5c22",
+		"SEAWEEDFS_WINDOWS_COMMIT": "51eb5ea94141e62187b0b41c22d01ae57dab5c22",
 	}
 	for key, want := range pins {
 		match := regexp.MustCompile(`(?m)^  ` + key + `: ([0-9a-f]{40})$`).FindStringSubmatch(workflow)
