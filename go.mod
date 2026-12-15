@@ -112,4 +112,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace github.com/seaweedfs/seaweedfs => github.com/AppMana/forks-seaweedfs v0.0.0-20261214234953-f3355a5cda1a
+replace github.com/seaweedfs/seaweedfs => github.com/AppMana/forks-seaweedfs v0.0.0-20261215000510-d6111198b897

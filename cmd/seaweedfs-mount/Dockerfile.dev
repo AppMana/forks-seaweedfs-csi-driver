@@ -1,7 +1,7 @@
 # SEAWEEDFS_COMMIT matches the build workflow; go.mod is the CSI API dependency.
 # Update via: docker build --build-arg SEAWEEDFS_COMMIT=<hash> ...
 ARG SEAWEEDFS_REPO=https://github.com/AppMana/forks-seaweedfs
-ARG SEAWEEDFS_COMMIT=f3355a5cda1af992f3bca57772fdae64b2f03b33
+ARG SEAWEEDFS_COMMIT=d6111198b897723cc4fa311a1e1de7aa1fb7e91b
 ARG GO_FUSE_REPO=https://github.com/AppMana/forks-go-fuse
 ARG GO_FUSE_BRANCH=appmana/windows-compile
 ARG GO_FUSE_COMMIT=7114a9ea6aeb9e6360aa05333f531be36bf36248
