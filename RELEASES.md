@@ -7,6 +7,53 @@ Each release is the exact images of one CI candidate (`build-images.yml`,
 Earlier releases (`v1.4.12-appmana.post.*`, `v1.4.26-appmana.post.*`)
 predate this file.
 
+## v1.4.42-appmana.post.1
+
+Source `b2490fecd9a85405081bd5480aae2d9d1c903341`, candidate
+`candidate-b2490fecd9a85405081bd5480aae2d9d1c903341-49467551188-1`.
+Linux and Windows mount images run weed 4.57
+`51eb5ea94141e62187b0b41c22d01ae57dab5c22` (`4.57-appmana.1`) with go-fuse
+`7114a9ea6aeb9e6360aa05333f531be36bf36248` (`v2.9.6`). Windows keeps WinFsp
+2.1.25156 and DLL `appmana-dll-2.1-066843359`
+(SHA256 `082f0cedc800a7ea29f726b9d3116358d20278c0de64f21ccb1c3e14d68c9d9e`).
+The node plugin builds against the same weed API.
+
+- Merges upstream `v1.4.42`: live FUSE mount handover and binary replacement
+  in the mount service (`Takeover`, `RunWeedReplacement`), per-target mount
+  tracking with per-volume and per-target lock ordering, persistent node-plugin
+  mount state and orphan mount/cache sweeps across restarts, and bounded
+  `logForwarder` + `outputTail` error reporting.
+- Mount binary advances to weed `4.57-appmana.1` (`51eb5ea94`) and go-fuse
+  `v2.9.6` (`7114a9ea6`), retaining `-cacheMinFreePercent`, asynchronous shared
+  disk-cache maintenance, sequential stream recovery, `ChunkReadAt` view scan
+  resume, and hedged stalled-replica chunk reads.
+- Preserves fork capabilities across Linux and Windows: `setns(2)` in-place
+  container bind-mount remounting after mount service restarts, unknown-flag
+  probing/filtering (`mountFlags`), stale instance-cache cleanup, quarantine on
+  failed unpublish, and Windows HostProcess job-object supervision + WinFsp
+  MSI self-installation.
+
+Compatibility: no required flag or cache-format changes; mount and node plugin
+roll independently. Existing cached chunks and staged mounts remain usable.
+
+Qualification: image build 49467551188 passed race and native Windows tests;
+weed `51eb5ea94` passed storage reliability 49467226366 (including 4-VM fault
+gates and isolated Windows WinFsp Git/LFS regressions) and Windows workflow
+49467226323. The exact four published candidate images passed fresh-bootstrap
+mixed Linux/Windows Kubernetes CSI recovery and VM power-loss crash readback
+qualification (stock signed WinFsp + app-local DLL attestation, Git LFS, native
+persistence, mixed Linux/Windows I/O, Linux supervisor restart, remount, and
+Windows node reboot).
+
+| Image | Digest |
+| --- | --- |
+| `seaweedfs-csi-driver:v1.4.42-appmana.post.1` | `sha256:cbbf15e48cab31220ac5d93100dec6872285c880d1a154c8afb8a97e3346410a` |
+| `seaweedfs-csi-driver:v1.4.42-appmana.post.1-linux-amd64` | `sha256:94927abfc613381be7d49cd7b813e3d0fa95f094165a63444d861ac72623c6a9` |
+| `seaweedfs-csi-driver:v1.4.42-appmana.post.1-windows-ltsc2022` | `sha256:5e5f664d84c512556ea9f53a4fc040e5b3ed55e047ff3f42880c5cf18f007e56` |
+| `seaweedfs-mount:v1.4.42-appmana.post.1` | `sha256:5c1ce1c0c01f9755ee9e1c4f62d3e3a3079177ccb7bf99797858d0627c6506e9` |
+| `seaweedfs-mount:v1.4.42-appmana.post.1-linux-amd64` | `sha256:441f5d30534c93a60375b01fb6013cdc80d421016a9e7dcc44b9fd5f324d84c8` |
+| `seaweedfs-mount:v1.4.42-appmana.post.1-windows-ltsc2022` | `sha256:e67c5c1c9ca7a0e8829a0ca217db09b57391b4e7ba4bc29e9728f795c2057ee5` |
+
 ## v1.4.34-appmana.post.7
 
 Source `aa3bcc484fdb4fadab7689e30509d9889e3d7bb6`, candidate
